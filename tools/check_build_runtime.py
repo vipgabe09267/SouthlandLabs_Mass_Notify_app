@@ -6,14 +6,15 @@ import ssl
 import struct
 import sys
 
-EXPECTED_PYTHON = (3, 14, 9)
+EXPECTED_PYTHON = (3, 14, 10)
+EXPECTED_PYTHON_VERSION = ".".join(map(str, EXPECTED_PYTHON))
 MIN_OPENSSL = (3, 5, 9)
 MIN_RELEASE_OPENSSL = (3, 5, 9)
 
 
 def main():
     if sys.version_info[:3] != EXPECTED_PYTHON or platform.python_implementation() != "CPython":
-        raise SystemExit("Build requires CPython 3.14.9; install it explicitly or update the reviewed build policy.")
+        raise SystemExit(f"Build requires CPython {EXPECTED_PYTHON_VERSION}; install it explicitly or update the reviewed build policy.")
     if sys.platform != "win32" or struct.calcsize("P") != 8 or platform.machine().lower() not in {"amd64", "x86_64"}:
         raise SystemExit("Build requires Windows x64.")
     match = re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)\b", ssl.OPENSSL_VERSION)

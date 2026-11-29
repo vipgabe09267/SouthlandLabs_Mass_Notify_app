@@ -6,13 +6,13 @@
 
 **Live announcements and weather alerts for Windows desktops.**
 
-[Download 1.0.14-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.14-beta/SLL_Mass_Notify_Installer.exe) | [Release notes](CHANGELOG.md) | [Project website](https://southlandlabs.dev/projects/mass-notify/app) | [Build checks](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/actions/workflows/ci.yml)
+[Download 1.0.15-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.15-beta/SLL_Mass_Notify_Installer.exe) | [Release notes](CHANGELOG.md) | [Project website](https://southlandlabs.dev/projects/mass-notify/app) | [Build checks](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/actions/workflows/ci.yml)
 
 </div>
 
 The Windows receiver for [Southland Labs Mass Notify Server](https://southlandlabs.dev/projects/mass-notify/server). It displays new notifications from your configured PBX and can read announcements and weather alerts aloud using local Piper speech.
 
-**1.0.14-beta** brings the Southland Labs name, artwork, and desktop colors. It fixes invisible text-field cursors, improves layouts at 100-200% scaling, and prevents speech from stopping before the audio device finishes playback.
+**1.0.15-beta** puts PBX setup first, gives sound and speech their own Settings tab, and makes alert actions easier to reach on narrow windows. It also prevents saved passwords from following a profile to a different PBX and keeps written alerts available when their images fail.
 
 ## Install or upgrade
 
@@ -21,7 +21,7 @@ Requires **Windows x64**, administrator access to install, and desktop credentia
 1. Download **SLL_Mass_Notify_Installer.exe** and run it.
 2. Open **Southland Labs Mass Notify** from the Start Menu.
 3. Enter the PBX's **HTTPS address**, desktop username, and password in Settings, then save.
-4. Select **Test connection** to check connectivity. Use **Local preview** to check the notification window and audio.
+4. Select **Test saved connection** to check the profiles you saved. Use **Local preview** to check the notification window and audio.
 5. Send a new desktop announcement from the PBX to verify delivery.
 
 **Upgrading from 1.0.13 or earlier:** download and run this installer manually. Earlier clients validate the previous repository and installer names and may not offer the renamed package through update checks. Setup recognizes the existing installation and preserves settings, saved credentials, History, downloaded voices, and installation preferences.
@@ -47,7 +47,7 @@ An incident response is confirmed only after the PBX accepts it. Unconfirmed req
 
 ## Speech and voices
 
-In **Settings > Notification sound**, use **Read announcements and alerts aloud (Piper)** to enable speech and select a voice. **English (US) / Lessac / low** is included and enabled by default.
+In **Settings > Sound and speech**, use **Read announcements and alerts aloud (Piper)** to enable speech and select a voice. **English (US) / Lessac / low** is included and enabled by default.
 
 Seven voices are optional downloads: Amy low, Lessac medium, Ryan low, French Siwis medium, German Thorsten low, Portuguese (Brazil) Faber medium, and Spanish Davefx medium. Select a voice and choose **Download voice**; progress and cancellation are available. Each optional voice is about **60 MiB**. Voices change pronunciation, not the message's language.
 
@@ -77,7 +77,7 @@ Update downloads are optional and disabled by default. Downloaded installers are
 Existing Basic authentication, endpoint paths, payload schema **1**, and SSE protocol **2** remain unchanged. Authenticated polling, streaming, and receipt requests include these legacy protocol header names:
 
 ```http
-X-SLS-Client-Version: 1.0.14-beta
+X-SLS-Client-Version: 1.0.15-beta
 X-SLS-Payload-Schema: 1
 X-SLS-SSE-Protocol: 2
 ```
@@ -100,24 +100,24 @@ Compatibility fixtures cover the PBX `0.1.8-beta` desktop and incident contracts
 | --- | --- |
 | Laptop just woke up | Allow networking to return. The app reconnects automatically and skips missed broadcasts. |
 | A new announcement does not appear | Check monitoring and the PBX profile are enabled, then open **Health**. Send a new announcement after reconnection. |
-| Connection test passes but no popup appears | The connection test sends no notification. Use **Local preview** or send a new announcement from the PBX. |
+| Connection test passes but no popup appears | The test verifies the saved settings. Use **Local preview** or send a new announcement from the PBX to check the popup. |
 | Speech is missing | Check the Piper toggle, selected voice download, output device, and **Test voice**. Turning off the chime does not disable separately enabled speech. |
 | PBX shows a pending receipt | Check Health and server compatibility. The server must link the exact-event receipt to its delivery result. |
 | Support needs details | Use **Export diagnostics**. The report omits credentials, PBX addresses, usernames, and notification bodies. |
 
 ## Build and validation
 
-Build on Windows x64 with **CPython 3.14.9** and the **.NET Framework 4.x C# compiler**. Dependencies and voice assets are pinned with hashes.
+Build on Windows x64 with **CPython 3.14.10** and the **.NET Framework 4.x C# compiler**. Dependencies and voice assets are pinned with hashes.
 
 ```powershell
 python tools/prepare_workspace_python.py
-.\build-installer.ps1 -Clean -Headless -PythonExecutable "$PWD\.tools\python-3.14.9\python.exe"
+.\build-installer.ps1 -Clean -Headless -PythonExecutable "$PWD\.tools\python-3.14.10\python.exe"
 .\.venv-build\Scripts\python.exe tools/run_isolated_desktop_checks.py --application "dist/SLL_Mass_Notify/SLL_Mass_Notify.exe"
 ```
 
 The headless build runs automated tests and package checks without visible windows. The second command runs native Settings, setup, delivery, and notification checks on a private Windows desktop without taking focus. Logs are written under `build/isolated-ui/`. Omit `-Headless` for the standard build's desktop checks; it cannot be combined with `-Release`.
 
-**1.0.14-beta validation:** 474 automated tests, private Windows UI checks at 100-200% scaling, installed upgrade checks, and rollback/uninstall fixtures. Speech checks validate real Piper PCM through its final frames with simulated delayed device completion; native Windows completion and cancellation were separately checked using digital silence. Tests do not send PBX announcements or play audible speech.
+**1.0.15-beta validation:** 478 automated tests, private Windows UI checks at 100-200% scaling, packaged speech and installer checks, and an in-place upgrade from 1.0.14-beta on Windows 11. The automated speech checks validate complete Piper output with simulated device completion and silent playback.
 
 Package verification checks the executable version and Southland Labs metadata, source bytecode, complete file inventories, bundled runtime libraries, and installer payload. Windows version resources come from `src/sll_version.py`. Run dependency checks with `python tools/audit_build_dependencies.py` and unit tests with `.\.venv-build\Scripts\python.exe -m unittest discover -v`.
 
@@ -140,7 +140,7 @@ For managed installs, run setup elevated with `--silent --accept-terms`. Optiona
 
 If an upgrade is interrupted, rerun setup. Recovery validates the protected journal, owned files, shortcut snapshots, and uninstall registration before restoring prior state. Modified or unowned files are retained for administrator review.
 
-This release is an **unsigned beta**. Production deployment requires publisher signing and clean-machine installation, upgrade, rollback, and uninstall qualification. Signed builds require `-Release`, `-SignTool`, `-CertificateThumbprint`, `-TrustedSignerSha256`, and `-TimestampUrl`. The build requires the reviewed Python 3.14.9 runtime with OpenSSL 3.5.9 and checks the exact dependency lock. Signed packages include a catalog for `Get-AuthenticodeSignature` and `Test-FileCatalog` verification.
+This release is an **unsigned beta**. Production deployment requires publisher signing and clean-machine installation, upgrade, rollback, and uninstall qualification. Signed builds require `-Release`, `-SignTool`, `-CertificateThumbprint`, `-TrustedSignerSha256`, and `-TimestampUrl`. The build requires the reviewed Python 3.14.10 runtime with OpenSSL 3.5.9 and checks the exact dependency lock. Signed packages include a catalog for `Get-AuthenticodeSignature` and `Test-FileCatalog` verification.
 
 </details>
 

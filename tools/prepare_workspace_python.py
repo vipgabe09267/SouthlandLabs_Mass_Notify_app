@@ -11,10 +11,11 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
-VERSION = "3.14.9"
+from check_build_runtime import EXPECTED_PYTHON_VERSION as VERSION
+
 BASE = f"https://www.python.org/ftp/python/{VERSION}/"
 ARCHIVE = f"python-{VERSION}-amd64.zip"
-EXPECTED_SHA256 = "874d01bac04b470c6e1422dfccb9e182b9efe90c6a8adc5fc50d66bf84c40191"
+EXPECTED_SHA256 = "cc28026a650970cc1570bb127312f1f9634eb67abfe157ae6ca1acbbc627d091"
 
 
 def main():

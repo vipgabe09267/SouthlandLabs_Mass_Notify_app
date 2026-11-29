@@ -114,6 +114,21 @@ class UpdateSchedulingTests(IsolatedClientTest):
             self.instance.check_for_updates_if_due()
         fetch.assert_not_called()
 
+    def test_missing_cached_installer_is_downloaded_even_when_release_id_is_saved(self):
+        self.instance.config.update(auto_update_enabled=True, downloaded_update_release_id="42")
+        self.real_presenter()
+        release = {"id": "42", "tag_name": "v9.0.0"}
+        archive = self.path / "SLL_Update_42.exe"
+        with mock.patch.object(client, "fetch_latest_github_release", return_value=release), \
+             mock.patch.object(client.sll_updates, "cached_release", return_value=None), \
+             mock.patch.object(client.sll_updates, "cleanup_downloads") as cleanup, \
+             mock.patch.object(client, "download_update_installer", return_value=archive) as download, \
+             mock.patch.object(client, "save_config"):
+            self.instance.check_for_updates_if_due()
+        download.assert_called_once_with(release)
+        cleanup.assert_called_once_with(client.UPDATE_DIR, keep=(archive,))
+        self.assertEqual(self.instance.config["downloaded_update_path"], str(archive))
+
 
 class DurableDeliveryIntegrationTests(IsolatedClientTest):
     def test_sqlite_commits_receipt_before_profile_cursor_changes(self):
@@ -449,6 +464,26 @@ class StreamAndReceiptIntegrationTests(IsolatedClientTest):
         self.assertEqual([row["event_id"] for row in self.instance.inbox.pending_receipts(self.namespace)], ["good"])
         self.assertEqual(self.instance.inbox.cursor(self.namespace), "good")
         self.assertEqual(worker.endpoint_cfg["last_stream_id"], "good")
+
+    def test_invalid_optional_image_preserves_delivery_and_receipt(self):
+        worker = self.worker()
+        payload = notification("image-alert", image_url="https://pbx.example.test:invalid/media.png")
+        self.assertTrue(worker._accept_payload(payload, json.dumps(payload), "image-alert"))
+        record = self.instance.inbox.history()[0]
+        self.assertEqual(record["payload"]["image_url"], "")
+        self.assertEqual([row["event_id"] for row in self.instance.inbox.pending_receipts(self.namespace)], ["image-alert"])
+
+    def test_full_quarantine_keeps_recent_error_and_does_not_interrupt_stream(self):
+        invalid = notification("large", desktop_all="true", message="test " * 15000)
+        # Send the oversized rejected payload through polling's shared handler.
+        worker = self.worker()
+        self.instance.inbox.quarantine(self.namespace, "old", {}, "Older rejected payload")
+        with mock.patch("sll_store.MAX_QUARANTINE_RECORDS", 1):
+            self.assertFalse(worker._accept_payload(invalid, json.dumps(invalid), "large"))
+            worker._consume_stream(io.BytesIO(authenticated() + sse("notification", notification("good"), "good")))
+        self.assertEqual([row["event_id"] for row in self.instance.inbox.quarantined()], ["large"])
+        self.assertEqual(self.instance.inbox.cursor(self.namespace), "good")
+        self.assertEqual([row["event_id"] for row in self.instance.inbox.history()], ["good"])
 
     def test_malformed_json_does_not_block_next_valid_stream_notification(self):
         malformed = b'id: bad-json\nevent: notification\ndata: {"title": broken\n\n'

@@ -116,4 +116,8 @@ def configure_theme(window):
         foreground=INK, bordercolor=BORDER)
     style.map("Treeview", background=[("selected", SELECTION)], foreground=[("selected", INK)])
     style.configure("Treeview.Heading", background=SURFACE, foreground=INK)
+    style.configure("TNotebook", background=PAGE, borderwidth=0)
+    style.configure("TNotebook.Tab", background=RAISED, foreground=MUTED, padding=(14, 8))
+    style.map("TNotebook.Tab", background=[("selected", SURFACE), ("active", BORDER)],
+              foreground=[("selected", INK)], focuscolor=[("focus", ACCENT)])
     return style

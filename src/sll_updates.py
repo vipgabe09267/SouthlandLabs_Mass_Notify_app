@@ -198,6 +198,24 @@ class ReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def cached_release(release: dict, directory: Path) -> Path | None:
+    """Reuse only the generated cache file named by current release metadata."""
+    if (not re.fullmatch(r"[0-9]{1,30}", str(release.get("id", "")))
+            or release.get("asset_name") not in DEFAULT_ASSETS):
+        return None
+    directory = Path(directory)
+    path = directory / f"SLL_Update_{release['id']}{Path(release['asset_name']).suffix}"
+    try:
+        if (directory.is_symlink() or directory.is_junction() or path.is_symlink()
+                or not path.is_file() or path.stat().st_size != release["asset_size"]):
+            return None
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return None
+    return path if f"sha256:{digest}" == release["asset_digest"] else None
+
+
 def download_release(release: dict, directory: Path, *, owner: str, repo: str,
                      user_agent: str = "Southland-Labs-Mass-Notify") -> Path:
     """Download an exact-size/hash installer asset without executing it."""
@@ -211,6 +229,8 @@ def download_release(release: dict, directory: Path, *, owner: str, repo: str,
             or release.get("asset_name") not in DEFAULT_ASSETS):
         raise UpdateError("Invalid release asset metadata")
     directory = Path(directory)
+    if directory.is_symlink() or directory.is_junction():
+        raise UpdateError("Update cache must be a local directory")
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / f"SLL_Update_{release_id}{Path(release['asset_name']).suffix}"
     request = urllib.request.Request(release["download_url"], headers={"User-Agent": user_agent, "Accept": "application/octet-stream"})
@@ -348,7 +368,7 @@ def cleanup_downloads(directory: Path, *, max_age_days: int = 7, max_bytes: int 
                       keep: tuple[Path, ...] = ()) -> int:
     """Only remove this updater's flat regular files; never traverse directories."""
     directory = Path(directory)
-    if not directory.is_dir() or directory.is_symlink():
+    if not directory.is_dir() or directory.is_symlink() or directory.is_junction():
         return 0
     keep_set = {Path(path).absolute() for path in keep}
     files = []
@@ -359,10 +379,11 @@ def cleanup_downloads(directory: Path, *, max_age_days: int = 7, max_bytes: int 
                 and path.is_file() and not path.is_symlink()):
             files.append((path, path.stat()))
     files.sort(key=lambda item: item[1].st_mtime, reverse=True)
-    retained, removed, cutoff = 0, 0, time.time() - max_age_days * 86400
+    retained = sum(info.st_size for path, info in files if path.absolute() in keep_set)
+    removed, cutoff = 0, time.time() - max_age_days * 86400
     for path, stat in files:
         if path.absolute() in keep_set:
-            retained += stat.st_size
+            continue
         elif stat.st_mtime < cutoff or retained + stat.st_size > max_bytes:
             path.unlink(missing_ok=True)
             removed += 1

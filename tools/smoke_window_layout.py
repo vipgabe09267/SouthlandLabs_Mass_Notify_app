@@ -97,6 +97,23 @@ def check_password_masking(settings):
         assert entry.cget("show") == "*", "Password was not masked again"
 
 
+def check_settings_workflow(settings):
+    form = settings.endpoint_forms[0]
+    form["endpoint"].set("https://first.example.test")
+    form["password"].set("fixture password")
+    form["endpoint"].set("https://FIRST.example.test:443")
+    assert form["password"].get() == "fixture password"
+    form["show_password"].set(True)
+    settings.toggle_password(0)
+    form["endpoint"].set("https://second.example.test")
+    assert not form["password"].get() and form["password_entry"].cget("show") == "*"
+    settings.test_button.invoke()
+    settings.app.update_settings.assert_not_called()
+    settings.app.test_now.assert_called_once_with(settings.finish_connection_test)
+    settings.finish_connection_test("Saved connection verified.")
+    assert settings.connection_test_status.get() == "Saved connection verified."
+
+
 def check_combobox_states(window):
     """Typing works only in editable mode; readonly/disabled modes stay safe."""
     holder = ttk.Frame(window)
@@ -183,6 +200,7 @@ def main():
                 assert check_text_controls(settings.window) >= 12
                 check_settings_header(settings)
                 check_password_masking(settings)
+                check_settings_workflow(settings)
                 with mock.patch.object(client, "Toplevel", side_effect=invisible):
                     toast = client.FaultToast(app, "The PBX connection is unavailable. Saved receipts will retry automatically when the network returns.")
                 toast.window.update()

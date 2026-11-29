@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 from sll_version import VERSION
 from build_setup_bootstrap import source_digest
+from check_build_runtime import EXPECTED_PYTHON_VERSION
 
 
 def normalized_code(code):
@@ -63,7 +64,8 @@ def verify_runtime_binaries(directory, *, include_sqlite=True):
 
 def verify(directory, main):
     inventory = json.loads((directory / "build-inventory.json").read_text(encoding="utf-8"))
-    if inventory["application_version"] != VERSION or inventory["python"] != "3.14.9" or inventory["openssl"] != ssl.OPENSSL_VERSION:
+    if (inventory["application_version"] != VERSION or inventory["python"] != EXPECTED_PYTHON_VERSION
+            or inventory["openssl"] != ssl.OPENSSL_VERSION):
         raise SystemExit(f"Unexpected runtime or application version in {directory}")
     verify_locked_packages(inventory["packages"])
     expected = {item["path"] for item in inventory["files"]}
@@ -170,7 +172,7 @@ def main():
     expected_report = f"SLL_PACKAGE_OK {VERSION} {digest(ROOT / 'build' / 'setup-payload.zip')} {source_digest()}"
     if report.stdout.strip() != expected_report:
         raise SystemExit(f"Bootstrap embedded package verification failed: {report.stdout!r}")
-    print(f"Verified app and self-contained installer: version {VERSION}, Python 3.14.9, {ssl.OPENSSL_VERSION}; inventories, source bytecode, identical app payload, and bootstrap package self-check.")
+    print(f"Verified app and self-contained installer: version {VERSION}, Python {EXPECTED_PYTHON_VERSION}, {ssl.OPENSSL_VERSION}; inventories, source bytecode, identical app payload, and bootstrap package self-check.")
     if headless:
         print("Headless validation: no windows were displayed. Setup construction was checked with its window withdrawn; interactive desktop smoke checks remain outstanding.")
 
