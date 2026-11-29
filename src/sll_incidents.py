@@ -44,7 +44,7 @@ def validate_projection(value: object, expected_id: str, username: str) -> dict:
     if (not isinstance(value, dict) or value.get("ok") is not True
             or value.get("success") is not True or type(value.get("schema")) is not int
             or value["schema"] != 1 or value.get("id") != expected_id
-            or value.get("state") not in {"open", "closed", "planned", "missed"}
+            or value.get("state") not in ("open", "closed", "planned", "missed")
             or type(value.get("is_test")) is not bool):
         raise ValueError("The PBX did not confirm authorized incident details")
     person = value.get("person")
@@ -168,6 +168,7 @@ class IncidentResponseWindow:
                 if projection["state"] != "open":
                     self.status.set("This incident is " + projection["state"] + ". New responses are unavailable.")
             else:
+                self.projection = None
                 self.status.set(("Response unconfirmed. " if submitted else "Unable to load incident. ") + error[:300])
             try:
                 pending = self.client.pending()

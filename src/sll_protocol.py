@@ -111,9 +111,10 @@ def validate_payload(payload: object) -> dict:
     revision = payload.get("revision", 0)
     if type(revision) is not int or revision < 0 or revision > 2147483647:
         raise ValueError("Invalid notification revision")
-    if payload.get("action", "notify") not in {"notify", "update", "cancel", "all_clear"}:
+    action = payload.get("action", "notify")
+    if not isinstance(action, str) or action not in {"notify", "update", "cancel", "all_clear"}:
         raise ValueError("Unsupported notification action")
-    if payload.get("action", "notify") in {"update", "cancel", "all_clear"}:
+    if action in {"update", "cancel", "all_clear"}:
         if not payload.get("incident_id") or revision < 1:
             raise ValueError("Incident updates and closures require an incident_id and positive revision")
     for name in ("title", "message", "body", "description", "effective", "expires", "severity", "priority_label", "language", "status"):

@@ -492,16 +492,15 @@ def endpoint_display_name(index: int, endpoint: dict) -> str:
 def endpoint_url_allowed(url: str) -> bool:
     try:
         parsed = urlparse(url)
-        return bool(parsed.scheme == "https" and parsed.hostname and parsed.username is None
-                    and parsed.password is None and (parsed.port is None or 1 <= parsed.port <= 65535))
+        return bool(parsed.scheme == "https" and normalize_pbx_address(url))
     except (ValueError, TypeError):
         return False
 
 
 def normalize_pbx_address(value: object) -> str:
-    address = safe_string(value)
-    if any(ord(char) < 32 or ord(char) == 127 for char in address):
+    if isinstance(value, str) and any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise ValueError("PBX address contains a control character.")
+    address = safe_string(value)
     if not address:
         return ""
     if "://" not in address:
@@ -514,7 +513,7 @@ def normalize_pbx_address(value: object) -> str:
         or parsed.password is not None
         or parsed.query
         or parsed.fragment
-        or any(char.isspace() for char in parsed.hostname or "")
+        or any(char.isspace() or char in "\\%" for char in parsed.hostname or "")
         or (parsed.port is not None and not 1 <= parsed.port <= 65535)
     ):
         raise ValueError("PBX address must be an HTTPS hostname or URL without credentials, query, or fragment.")
@@ -1173,7 +1172,13 @@ class HttpSchemeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 class SameOriginRedirectHandler(HttpSchemeRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if request_origin(req.full_url) != request_origin(newurl):
+        try:
+            destination = urlparse(newurl)
+            allowed = (destination.username is None and destination.password is None
+                       and request_origin(req.full_url) == request_origin(newurl))
+        except ValueError:
+            allowed = False
+        if not allowed:
             raise urllib.error.HTTPError(
                 req.full_url,
                 code,
@@ -1181,8 +1186,7 @@ class SameOriginRedirectHandler(HttpSchemeRedirectHandler):
                 headers,
                 fp,
             )
-        if (req.has_header("Authorization") and urlparse(req.full_url).path == "/api/sipnotify/desktop/media"
-                and newurl != req.full_url):
+        if req.has_header("Authorization") and urlparse(req.full_url).path == "/api/sipnotify/desktop/media":
             raise urllib.error.HTTPError(req.full_url, code,
                 "Authenticated desktop media redirects are blocked", headers, fp)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -1589,15 +1593,19 @@ def resolve_image_url(image_url: str, endpoint: str) -> str:
 
 
 def normalize_alert_urls(alert: AlertData, endpoint: str) -> None:
-    alert.image_url = resolve_image_url(alert.image_url, endpoint)
     alert.source_endpoint = endpoint
-    if alert.image_url:
-        image_origin = request_origin(alert.image_url)
-        source_origin = request_origin(endpoint)
-        if image_origin != source_origin:
-            alert.image_url = ""
-        elif image_origin[0] != "https":
-            alert.image_url = ""
+    if not alert.image_url:
+        return
+    try:
+        image_url = resolve_image_url(alert.image_url, endpoint)
+        parsed = urlparse(image_url)
+        if (parsed.scheme == "https" and parsed.username is None and parsed.password is None
+                and request_origin(image_url) == request_origin(endpoint)):
+            alert.image_url = image_url
+            return
+    except ValueError:
+        pass  # An unusable optional image must never block the written alert.
+    alert.image_url = ""
 
 
 def fetch_image_bytes(
@@ -1811,6 +1819,7 @@ class SettingsWindow:
         self.logo_image = None
         self.monitor_badge: ttk.Label | None = None
         self.test_button: ttk.Button | None = None
+        self.connection_test_status = StringVar(value="Save changes before testing a new or edited connection.")
 
         self._build(cfg)
         self.poll_voice_download()
@@ -1875,68 +1884,55 @@ class SettingsWindow:
         content = ttk.Frame(self.window, style="Surface.TFrame")
         content.grid(row=1, column=0, sticky="nsew", padx=16, pady=(14, 10))
 
-        def make_scroll_area(parent: ttk.Frame) -> ttk.Frame:
+        def make_scroll_area(parent: ttk.Frame) -> ScrollableBody:
             parent.rowconfigure(0, weight=1)
             parent.columnconfigure(0, weight=1)
             body = ScrollableBody(parent, style="Surface.TFrame")
             body.grid(row=0, column=0, sticky="nsew")
-            return body.content
+            return body
 
-        mass_frame = make_scroll_area(content)
+        content.rowconfigure(0, weight=1)
+        content.columnconfigure(0, weight=1)
+        self.tabs = ttk.Notebook(content)
+        self.tabs.grid(row=0, column=0, sticky="nsew")
+        self.connection_tab = ttk.Frame(self.tabs, padding=(0, 8, 0, 0))
+        sound_tab = ttk.Frame(self.tabs, padding=(0, 8, 0, 0))
+        app_tab = ttk.Frame(self.tabs, padding=(0, 8, 0, 0))
+        self.tabs.add(self.connection_tab, text="PBX connections")
+        self.tabs.add(sound_tab, text="Sound and speech")
+        self.tabs.add(app_tab, text="App preferences")
+        self.tabs.enable_traversal()
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _event: self.mask_password(self.selected_endpoint_index))
 
-        overview = ttk.Frame(mass_frame, style="Surface.TFrame")
-        overview.pack(fill="x", pady=(0, 16))
-        overview.columnconfigure(0, weight=1, uniform="overview")
-        overview.columnconfigure(1, weight=1, uniform="overview")
-
-        general = ttk.Frame(overview, padding=16, style="Card.TFrame")
-        general.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        ttk.Label(general, text="App behavior", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(
-            general,
-            text="Monitoring, Windows startup, and update downloads.",
-            style="Hint.TLabel",
-            wraplength=430,
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 13))
+        general = ttk.Frame(make_scroll_area(app_tab).content, padding=16, style="Card.TFrame")
+        general.pack(fill="x")
         ttk.Checkbutton(general, text="Enable background monitoring", variable=self.enabled_var, style="Card.TCheckbutton").grid(
-            row=2, column=0, columnspan=4, sticky="w"
+            row=0, column=0, sticky="w"
         )
         ttk.Checkbutton(general, text="Run at Windows startup", variable=self.startup_var, style="Card.TCheckbutton").grid(
-            row=3, column=0, columnspan=4, sticky="w"
+            row=1, column=0, sticky="w"
         )
         ttk.Checkbutton(
             general,
-            text="Download available updates for administrator review",
+            text="Download updates for administrator review",
             variable=self.auto_update_var,
             style="Card.TCheckbutton",
-        ).grid(row=4, column=0, columnspan=4, sticky="w")
-        general.columnconfigure(3, weight=1)
+        ).grid(row=2, column=0, sticky="w")
 
-        audio = ttk.Frame(overview, padding=16, style="Card.TFrame")
-        audio.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-        ttk.Label(audio, text="Notification sound", style="Section.TLabel").grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(
-            audio,
-            text="Choose the sound played for new notifications.",
-            style="Hint.TLabel",
-            wraplength=430,
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(3, 15))
-        ttk.Label(audio, text="Notification sound", style="Hint.TLabel").grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 4))
-        self.audio_combo = ttk.Combobox(audio, textvariable=self.audio_var, values=list_audio_choices(), state="readonly", width=32)
+        audio = ttk.Frame(make_scroll_area(sound_tab).content, padding=16, style="Card.TFrame")
+        audio.pack(fill="x")
+        ttk.Label(audio, text="Notification sound", style="Section.TLabel").grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        self.audio_combo = ttk.Combobox(audio, textvariable=self.audio_var, values=list_audio_choices(), state="readonly", width=24)
         self.audio_combo.grid(row=3, column=0, columnspan=4, sticky="ew")
         audio_actions = ttk.Frame(audio, style="Panel.TFrame")
         audio_actions.grid(row=4, column=0, columnspan=4, sticky="w", pady=(11, 0))
         ttk.Button(audio_actions, text="Play sound", command=self.play_selected_audio).pack(side="left", padx=(0, 8))
         ttk.Button(audio_actions, text="Import WAV", command=self.import_audio).pack(side="left")
-        ttk.Label(
-            audio,
-            text="Custom WAV files are stored with your app settings.",
-            style="Hint.TLabel",
-        ).grid(row=5, column=0, columnspan=4, sticky="w", pady=(12, 0))
+        ttk.Separator(audio).grid(row=5, column=0, columnspan=4, sticky="ew", pady=(16, 0))
         ttk.Checkbutton(audio, text="Read announcements and alerts aloud (Piper)", variable=self.tts_var,
                         style="Card.TCheckbutton").grid(row=6, column=0, columnspan=4, sticky="w", pady=(14, 6))
         voice_combo = ttk.Combobox(audio, textvariable=self.tts_voice_var, values=list(VOICES.values()),
-                                  state="readonly", width=36)
+                                  state="readonly", width=24)
         voice_combo.grid(row=7, column=0, columnspan=4, sticky="ew")
         voice_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_voice_controls())
         ttk.Label(audio, text="Offline speech after the sound. Voice selection does not translate messages.",
@@ -1956,18 +1952,15 @@ class SettingsWindow:
         audio.columnconfigure(0, weight=1)
         self.refresh_audio_choices()
 
-        endpoints_frame = ttk.Frame(mass_frame, padding=16, style="Card.TFrame")
-        endpoints_frame.pack(fill="both", expand=True, pady=(0, 12))
-        endpoint_heading = ttk.Frame(endpoints_frame, style="Panel.TFrame")
-        endpoint_heading.pack(fill="x")
-        ttk.Label(endpoint_heading, text="PBX connections", style="Section.TLabel").pack(side="left", anchor="w")
-        ttk.Label(endpoint_heading, text="Up to three connections", style="Hint.TLabel").pack(side="right", anchor="e")
+        self.connection_scroll = make_scroll_area(self.connection_tab)
+        endpoints_frame = ttk.Frame(self.connection_scroll.content, padding=16, style="Card.TFrame")
+        endpoints_frame.pack(fill="both", expand=True)
         ttk.Label(
             endpoints_frame,
-            text="Passwords are stored securely for your Windows account.",
+            text="Use the HTTPS address and desktop credentials from your PBX administrator.",
             style="Hint.TLabel",
-            wraplength=680,
-        ).pack(anchor="w", pady=(3, 14))
+            wraplength=435,
+        ).pack(anchor="w", pady=(0, 12))
 
         selector = ttk.Frame(endpoints_frame, style="Panel.TFrame")
         selector.pack(fill="x", pady=(0, 12))
@@ -1990,6 +1983,10 @@ class SettingsWindow:
             if index != 0:
                 group.grid_remove()
 
+        test_feedback = ttk.Label(endpoints_frame, textvariable=self.connection_test_status,
+                                  style="Hint.TLabel", wraplength=435)
+        test_feedback.pack(before=selector, anchor="w", fill="x", pady=(0, 8))
+
         footer = ttk.Frame(self.window, padding=(16, 10), style="StatusBar.TFrame")
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
@@ -2003,11 +2000,11 @@ class SettingsWindow:
 
         actions = ttk.Frame(footer, style="StatusBar.TFrame")
         actions.grid(row=1, column=0, columnspan=2, sticky="w")
-        self.test_button = ttk.Button(actions, text="Test connection", command=self.test_now)
-        action_buttons = [self.test_button,
-            ttk.Button(actions, text="Save changes", style="Accent.TButton", command=self.save),
+        self.test_button = ttk.Button(actions, text="Test saved connection", command=self.test_now)
+        action_buttons = [ttk.Button(actions, text="Save changes", style="Accent.TButton", command=self.save),
+            self.test_button,
             ttk.Button(actions, text="Close", command=self.close),
-            ttk.Button(actions, text="Exit", command=self.quit_app)]
+            ttk.Button(actions, text="Exit app", command=self.quit_app)]
         tools_row = ttk.Frame(footer, style="StatusBar.TFrame")
         tools_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         tool_buttons = [ttk.Button(tools_row, text=label, command=command) for label, command in (
@@ -2028,17 +2025,21 @@ class SettingsWindow:
 
 
     def _build_endpoint_tab(self, parent: ttk.Frame, index: int, endpoint: dict) -> None:
+        address = endpoint["endpoint"]
+        try:
+            origin = normalize_pbx_address(address)
+        except ValueError:
+            origin = ""
         form = {
             "name": StringVar(value=safe_string(endpoint.get("name")) or f"PBX {index + 1}"),
-            "endpoint": StringVar(value=safe_string(endpoint.get("endpoint"))),
+            "endpoint": StringVar(value=address),
             "username": StringVar(value=safe_string(endpoint.get("username"))),
-            "password": StringVar(value=unprotect_secret(safe_string(endpoint.get("password")))),
+            "password": StringVar(value=unprotect_secret(endpoint["password"]) if origin else ""),
             "enabled": BooleanVar(value=bool(endpoint.get("enabled", index == 0))),
             "reconnect_automatically": BooleanVar(value=bool(endpoint.get("reconnect_automatically", True))),
             "authenticated_images_enabled": BooleanVar(value=endpoint.get("authenticated_images_enabled") is True),
             "show_password": BooleanVar(value=False),
-            "password_entry": None,
-            "warning_label": None,
+            "password_origin": origin,
         }
         self.endpoint_forms.append(form)
 
@@ -2056,20 +2057,20 @@ class SettingsWindow:
         ttk.Label(parent, text="PBX address", style="Field.TLabel").grid(
             row=1, column=1, columnspan=3, sticky="w"
         )
-        ttk.Entry(parent, textvariable=form["name"], width=24).grid(
+        ttk.Entry(parent, textvariable=form["name"], width=12).grid(
             row=2, column=0, sticky="ew", pady=(4, 0), padx=(0, 10)
         )
-        ttk.Entry(parent, textvariable=form["endpoint"], width=64).grid(
-            row=2, column=1, columnspan=3, sticky="ew", pady=(4, 0)
-        )
+        form["address_entry"] = ttk.Entry(parent, textvariable=form["endpoint"], width=16)
+        form["address_entry"].grid(row=2, column=1, columnspan=3, sticky="ew", pady=(4, 0))
 
         username_label = ttk.Label(parent, text="Username", style="Field.TLabel")
         username_label.grid(row=3, column=0, sticky="w", pady=(14, 0))
-        username_entry = ttk.Entry(parent, textvariable=form["username"], width=28)
+        username_entry = ttk.Entry(parent, textvariable=form["username"], width=12)
         username_entry.grid(row=4, column=0, sticky="ew", pady=(4, 0), padx=(0, 10))
+        form["username_entry"] = username_entry
         password_label = ttk.Label(parent, text="Password", style="Field.TLabel")
         password_label.grid(row=3, column=1, sticky="w", pady=(14, 0))
-        password_entry = ttk.Entry(parent, textvariable=form["password"], width=36, show="*")
+        password_entry = ttk.Entry(parent, textvariable=form["password"], width=16, show="*")
         password_entry.grid(row=4, column=1, columnspan=3, sticky="ew", pady=(4, 0))
         form["password_entry"] = password_entry
 
@@ -2089,9 +2090,9 @@ class SettingsWindow:
             command=lambda idx=index: self.toggle_password(idx),
         ).pack(side="right")
 
-        warning_label = ttk.Label(parent, text="", style="InsetHint.TLabel", wraplength=820)
+        warning_label = ttk.Label(parent, text="", style="InsetHint.TLabel", wraplength=400)
         warning_label.grid(row=6, column=0, columnspan=4, sticky="w", pady=(10, 0))
-        ttk.Checkbutton(parent, text="\U0001f9ea Labs: authenticated images (requires compatible PBX)",
+        ttk.Checkbutton(parent, text="Labs: authenticated images",
                         variable=form["authenticated_images_enabled"], style="Inset.TCheckbutton").grid(
                             row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
         form["warning_label"] = warning_label
@@ -2100,11 +2101,14 @@ class SettingsWindow:
         parent.columnconfigure(2, weight=0)
         parent.columnconfigure(3, weight=0)
         form["endpoint"].trace_add("write", lambda *_args, idx=index: self.update_endpoint_warning(idx))
+        form["password"].trace_add("write", lambda *_args, idx=index: self.update_endpoint_warning(idx))
         self.update_endpoint_warning(index)
 
     def show_endpoint(self, index: int) -> None:
         if not 0 <= index < len(self.endpoint_panels):
             return
+        if index != self.selected_endpoint_index:
+            self.mask_password(self.selected_endpoint_index)
         self.selected_endpoint_index = index
         for panel_index, panel in enumerate(self.endpoint_panels):
             if panel_index == index:
@@ -2199,19 +2203,22 @@ class SettingsWindow:
 
     def update_endpoint_warning(self, index: int) -> None:
         form = self.endpoint_forms[index]
-        label = form.get("warning_label")
-        if label is None:
-            return
-        address = form["endpoint"].get().strip()
-        if not address:
-            label.configure(text="HTTPS · certificate validation on", style="InsetHint.TLabel")
-            return
+        label = form["warning_label"]
         try:
-            normalize_pbx_address(address)
+            origin = normalize_pbx_address(form["endpoint"].get())
         except ValueError as exc:
             label.configure(text=safe_string(exc), style="RedWarning.TLabel")
             return
-        label.configure(text="HTTPS · certificate validation on", style="InsetHint.TLabel")
+        previous = form["password_origin"]
+        if form["password"].get() and previous and previous != origin:
+            form["password"].set("")
+            self.mask_password(index)
+        form["password_origin"] = origin if form["password"].get() else ""
+        hint = "Enter the PBX hostname or HTTPS address."
+        if origin:
+            hint = ("HTTPS with certificate validation." if form["password"].get() else
+                    "Enter the desktop password for this PBX. Changing the address clears the password.")
+        label.configure(text=hint, style="InsetHint.TLabel")
 
     def toggle_password(self, index: int) -> None:
         form = self.endpoint_forms[index]
@@ -2219,33 +2226,40 @@ class SettingsWindow:
         if entry is not None:
             entry.configure(show="" if form["show_password"].get() else "*")
 
+    def mask_password(self, index: int) -> None:
+        self.endpoint_forms[index]["show_password"].set(False)
+        self.toggle_password(index)
+
+    def show_profile_error(self, index: int, field: str, title: str, message: str) -> None:
+        self.tabs.select(self.connection_tab)
+        self.show_endpoint(index)
+        messagebox.showerror(title, f"PBX {index + 1}. {message}", parent=self.window)
+        self.endpoint_forms[index][field].focus_set()
+
     def collect_settings(self) -> list[dict] | None:
         endpoints: list[dict] = []
         active_count = 0
         for index, form in enumerate(self.endpoint_forms):
             name = form["name"].get().strip() or f"PBX {index + 1}"
-            raw_url = form["endpoint"].get().strip()
+            raw_url = form["endpoint"].get()
             try:
                 url = normalize_pbx_address(raw_url) if raw_url else ""
             except ValueError as exc:
-                messagebox.showerror("PBX address", f"PBX profile {index + 1}: {exc}")
+                self.show_profile_error(index, "address_entry", "PBX address", str(exc))
                 return None
-            username = form["username"].get().strip()
+            raw_username = form["username"].get()
+            username = raw_username.strip()
             password = form["password"].get()
             endpoint_enabled = bool(form["enabled"].get())
 
-            if url and not endpoint_url_allowed(url):
-                messagebox.showerror(
-                    "PBX address",
-                    f"PBX {index + 1} must use a valid HTTPS hostname or URL.",
-                )
+            if ":" in username or any(ord(char) < 32 or ord(char) == 127 for char in raw_username):
+                self.show_profile_error(index, "username_entry", "Desktop username",
+                                        "The username cannot contain colons or control characters.")
                 return None
             if endpoint_enabled and url:
                 if not username or not password:
-                    messagebox.showerror(
-                        "Username/password required",
-                        f"PBX {index + 1} needs both a desktop username and password.",
-                    )
+                    self.show_profile_error(index, "username_entry" if not username else "password_entry",
+                                            "Desktop credentials", "Enter both a desktop username and password.")
                     return None
                 active_count += 1
 
@@ -2260,7 +2274,7 @@ class SettingsWindow:
                     "authenticated_images_enabled": (bool(form["authenticated_images_enabled"].get())
                                                        if "authenticated_images_enabled" in form else False),
                     "username": username,
-                    "password": password,
+                    "password": password if url else "",
                     "credential_revision": int(self.app.get_endpoint_state(index, "credential_revision") or 0),
                     "last_event_id": self.app.get_endpoint_state(index, "last_event_id"),
                     "last_fingerprint": self.app.get_endpoint_state(index, "last_fingerprint"),
@@ -2271,7 +2285,8 @@ class SettingsWindow:
             )
 
         if self.enabled_var.get() and active_count == 0:
-            messagebox.showerror("No active endpoint", "Enable and configure at least one endpoint, or disable monitoring.")
+            self.show_profile_error(self.selected_endpoint_index, "address_entry", "No active PBX",
+                                    "Configure and enable a PBX, or turn off monitoring in App preferences.")
             return None
         return endpoints
 
@@ -2291,7 +2306,7 @@ class SettingsWindow:
                 announcement_tts_voice=next((k for k, v in VOICES.items() if v == self.tts_voice_var.get()), DEFAULT_VOICE),
             )
         except Exception as exc:
-            messagebox.showerror("Save settings", f"Settings were not saved. Your previous configuration was retained.\n\n{exc}")
+            messagebox.showerror("Save settings", f"Could not save settings.\n\n{exc}", parent=self.window)
             return False
         if self.monitor_badge is not None:
             enabled = bool(self.enabled_var.get())
@@ -2299,26 +2314,27 @@ class SettingsWindow:
                 text="Monitoring enabled" if enabled else "Monitoring disabled",
                 style="BadgeOn.TLabel" if enabled else "BadgeOff.TLabel",
             )
-        active_count = sum(bool(form["enabled"].get() and form["endpoint"].get().strip()) for form in self.endpoint_forms)
-        self.status_label.configure(text=f"Settings saved. {active_count} endpoint{'s' if active_count != 1 else ''} active.")
+        self.connection_test_status.set("Settings saved. Test the saved connection to verify PBX access.")
+        self.status_label.configure(text="Settings saved.")
         return True
 
     def test_now(self) -> None:
-        if not self.save():
-            return
+        self.tabs.select(self.connection_tab)
+        self.connection_scroll.canvas.yview_moveto(0)
         if self.test_button is not None:
             self.test_button.configure(state="disabled")
-        self.status_label.configure(text="Checking authentication and live delivery activity...")
+        self.connection_test_status.set("Checking saved PBX connections…")
         self.app.test_now(self.finish_connection_test)
 
     def finish_connection_test(self, message: str) -> None:
         if not self.window.winfo_exists():
             return
-        self.status_label.configure(text=message)
+        self.connection_test_status.set(message)
         if self.test_button is not None:
             self.test_button.configure(state="normal")
 
     def close(self) -> None:
+        self.mask_password(self.selected_endpoint_index)
         if self.app.tray is not None and not self.app.tray.available:
             self.window.iconify()
             return
@@ -2394,6 +2410,7 @@ class EndpointTransportWorker:
         self.session_id = ""
         self.client_id = ""
         self.preferred_transport = None
+        self.poll_interval_seconds = 5.0
         self.server_retry_seconds = 1.0
         self.authenticated_event = threading.Event()
         self.auth_lock = threading.RLock()
@@ -2676,6 +2693,7 @@ class EndpointTransportWorker:
                     if type(interval) not in (int, float) or not 1 <= interval <= 300:
                         raise StreamProtocolError("Invalid desktop polling interval")
                     poll_interval = delay = float(interval)
+                    self.poll_interval_seconds = poll_interval
                 next_cursor = None
                 has_more = False
                 if "last_event_id" in data:
@@ -3422,8 +3440,11 @@ class MassNotifyApp:
                     # The Settings form edits an account, not the server-issued
                     # enrollment binding. Retain that binding for an unchanged
                     # origin/username even when the form does not carry it.
-                    if (profile_namespace(dict(old, desktop_client_id=""))
-                            != profile_namespace(dict(candidate, desktop_client_id=""))):
+                    try:
+                        old_origin = normalize_pbx_address(old["endpoint"])
+                    except ValueError:
+                        old_origin = old["endpoint"]  # An outdated address can still be replaced.
+                    if (old_origin, old["username"]) != (normalize_pbx_address(candidate["endpoint"]), candidate["username"]):
                         candidate["desktop_client_id"] = ""
                         candidate["live_polling_until"] = 0
                         for key in ("last_event_id", "last_stream_id", "last_fingerprint"):
@@ -3507,7 +3528,7 @@ class MassNotifyApp:
             if live_count == len(states) and live_count:
                 self.status_text = f"Connected: {live_count}/{len(states)} PBX profiles."
                 if "POLLING" in states:
-                    self.status_text += " Live polling active (5-second checks)."
+                    self.status_text += " Live polling active."
             elif live_count:
                 self.status_text = f"Degraded: {live_count}/{len(states)} PBX profiles connected. {detail}"
             else:
@@ -3574,7 +3595,11 @@ class MassNotifyApp:
             try:
                 event_id = validate_id(event_id, optional=False)
             except ValueError:
-                event_id = "invalid-" + hashlib.sha256(json.dumps(payload, ensure_ascii=True).encode()).hexdigest()
+                try:
+                    serialized = json.dumps(payload, ensure_ascii=True)
+                except (ValueError, RecursionError):
+                    serialized = error
+                event_id = "invalid-" + hashlib.sha256(serialized.encode("utf-8")).hexdigest()
             self.inbox.quarantine(profile_namespace(endpoint), event_id, payload, error, stream_id=stream_id)
         self.record_fault(f"protocol-{index}", "A PBX notification could not be interpreted. It was retained for review; open Health for details.")
 
@@ -3676,13 +3701,19 @@ class MassNotifyApp:
         result = {"last_update_check_ts": now, "last_update_error": ""}
         try:
             release = fetch_latest_github_release(cfg.get("update_channel", "stable"))
-            if release and release["id"] != cfg.get("downloaded_update_release_id"):
-                archive = download_update_installer(release)
+            if release:
+                archive = sll_updates.cached_release(release, UPDATE_DIR)
+                needs_download = archive is None
+                if needs_download:
+                    result.update(downloaded_update_release_id="", downloaded_update_path="", downloaded_update_tag="")
+                    archive = download_update_installer(release)
                 sll_updates.cleanup_downloads(UPDATE_DIR, keep=(archive,))
                 result.update(downloaded_update_release_id=release["id"],
                     downloaded_update_path=str(archive), downloaded_update_tag=release["tag_name"])
-                self.ui_queue.put(("update_ready", release["tag_name"]))
+                if needs_download or release["id"] != cfg.get("downloaded_update_release_id"):
+                    self.ui_queue.put(("update_ready", release["tag_name"]))
             else:
+                result.update(downloaded_update_release_id="", downloaded_update_path="", downloaded_update_tag="")
                 sll_updates.cleanup_downloads(UPDATE_DIR)
         except Exception as exc:
             result["last_update_error"] = safe_string(exc)
@@ -3785,16 +3816,17 @@ class MassNotifyApp:
         with self.worker_lock:
             worker = self.workers.get(index)
             status = self.transport_statuses.get(index)
-            return bool(
-                worker is not None
-                and worker.thread.is_alive()
-                and worker.signature == endpoint_worker_signature(endpoint_cfg)
-                and status is not None
-                and status[0] in {"AUTHENTICATED", "POLLING"}
-                and time.monotonic() - worker.last_activity < SSE_READ_TIMEOUT_SECONDS
-                and worker.last_stream_signal > 0
-                and time.monotonic() - worker.last_stream_signal < 45
-            )
+            if (worker is None or not worker.thread.is_alive() or status is None
+                    or status[0] not in {"AUTHENTICATED", "POLLING"}
+                    or worker.signature != endpoint_worker_signature(endpoint_cfg)):
+                return False
+            now = time.monotonic()
+            if status[0] == "POLLING":
+                freshness = max(45, worker.poll_interval_seconds + 10)
+            else:
+                freshness = 45
+            return (worker.last_stream_signal > 0 and now - worker.last_stream_signal < freshness
+                    and now - worker.last_activity < max(freshness, SSE_READ_TIMEOUT_SECONDS))
 
     def test_now(self, callback) -> None:
         if self.connection_test_event.is_set():
@@ -3902,7 +3934,6 @@ class MassNotifyApp:
                 failures.append(message)
             finally:
                 self.connection_test_event.clear()
-                self.status_text = message
                 if failures:
                     log(message)
                 self.ui_queue.put(("test_result", (callback, message)))

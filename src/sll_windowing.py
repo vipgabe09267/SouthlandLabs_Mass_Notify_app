@@ -107,6 +107,26 @@ class ScrollableBody(ttk.Frame):
             self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         self.content.bind("<Configure>", resize)
         self.canvas.bind("<Configure>", resize)
+
+        def reveal_focus(event):
+            widget = event.widget
+            ancestor = widget
+            while ancestor is not None and ancestor is not self.content:
+                ancestor = getattr(ancestor, "master", None)
+            if ancestor is None or not widget.winfo_ismapped():
+                return
+            for position, viewport, size, content_size, view, move in (
+                (widget.winfo_rootx() - self.canvas.winfo_rootx(), self.canvas.winfo_width(),
+                 widget.winfo_width(), self.content.winfo_width(), self.canvas.xview, self.canvas.xview_moveto),
+                (widget.winfo_rooty() - self.canvas.winfo_rooty(), self.canvas.winfo_height(),
+                 widget.winfo_height(), self.content.winfo_height(), self.canvas.yview, self.canvas.yview_moveto),
+            ):
+                shift = position if position < 0 else max(0, position + min(size, viewport) - viewport)
+                if shift:
+                    move(view()[0] + shift / max(1, content_size))
+
+        parent.winfo_toplevel().bind("<FocusIn>", reveal_focus, add="+")
+
         def wheel(event):
             widget = event.widget
             while widget is not None and widget is not self:

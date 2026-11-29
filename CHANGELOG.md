@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.15-beta - 2026-11-28
+
+- Open Settings on PBX connections, with dedicated tabs for sound, speech, and app preferences. Test saved connections without applying pending edits. Improve keyboard scrolling, History search, and alert actions on narrow windows.
+- Clear the password field when the PBX origin changes. Reject malformed PBX addresses and authenticated media redirects.
+- Keep written alerts and their receipts available when an optional image URL is invalid. Bound rejected-payload storage so a full quarantine cannot stop later notifications.
+- Require refreshed incident details before offering a new response after a failed refresh. Preserve deliberate retries of saved responses.
+- Recheck cached installers against release metadata and download a fresh copy when the cached file is missing or damaged.
+- Bundle CPython 3.14.10, which distrusts the compromised eMudhra intermediate CA keys (CVE-2026-115557).
+
 ## 1.0.14-beta - 2026-10-30
 
 - Wait for Windows audio-device completion before marking speech finished or removing its WAV file, preventing the final words from being cut off by a duration timer. Keep speech output separate from chime previews, while retaining Dismiss, expiry, shutdown, and urgent-alert interruption.

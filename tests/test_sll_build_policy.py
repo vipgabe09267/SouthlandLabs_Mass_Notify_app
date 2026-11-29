@@ -23,15 +23,15 @@ class RuntimePolicyTests(unittest.TestCase):
             runtime.main()
 
     def test_current_reviewed_runtime_is_accepted(self):
-        self.check_runtime((3,14,9), 'OpenSSL 3.5.9 29 Sep 2026')
+        self.check_runtime((3,14,10), 'OpenSSL 3.5.9 29 Sep 2026')
 
     def test_previous_python_runtime_is_rejected(self):
         with self.assertRaises(SystemExit):
-            self.check_runtime((3,14,7), 'OpenSSL 3.5.9 29 Sep 2026')
+            self.check_runtime((3,14,9), 'OpenSSL 3.5.9 29 Sep 2026')
 
     def test_previous_tls_patch_is_rejected(self):
         with self.assertRaises(SystemExit):
-            self.check_runtime((3,14,9), 'OpenSSL 3.5.8 25 Aug 2026')
+            self.check_runtime((3,14,10), 'OpenSSL 3.5.8 25 Aug 2026')
 
 
 class PackageInventoryTests(unittest.TestCase):

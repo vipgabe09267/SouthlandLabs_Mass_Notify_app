@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from sll_protocol import notification_priority, notification_expiry, wants_beep
 from sll_windowing import fit_window
-from sll_theme import configure_theme, configure_text, SURFACE
+from sll_theme import configure_theme, configure_text, ERROR, SURFACE
 
 
 LOG = logging.getLogger(__name__)
@@ -535,17 +535,23 @@ class AlertPresenter:
         self._history_window = window
         window.title("Southland Labs Mass Notify — Notification history")
         configure_theme(window)
-        fit_window(window, (850, 600))
-        window.minsize(420, 300)
+        fit_window(window, (850, 600), minimum=(420, 300))
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         search = tk.StringVar()
         ttk.Label(frame, text="Search notification history").pack(anchor="w")
         entry = ttk.Entry(frame, textvariable=search)
         entry.pack(fill="x", pady=(4, 8))
-        rows = tk.Listbox(frame, height=9, exportselection=False)
+        results = ttk.Frame(frame)
+        results.pack(fill="both", expand=True)
+        rows = tk.Listbox(results, height=8, exportselection=False)
+        scrollbar = ttk.Scrollbar(results, command=rows.yview)
+        rows.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
         rows.pack(fill="both", expand=True)
-        details = ScrolledText(frame, wrap="word", height=12, font="TkTextFont")
+        count = tk.StringVar()
+        ttk.Label(frame, textvariable=count).pack(anchor="w", pady=(4, 0))
+        details = ScrolledText(frame, wrap="word", height=9, font="TkTextFont")
         configure_text(details)
         details.pack(fill="both", expand=True, pady=(8, 0))
         ttk.Label(frame, text="Responses shown here are recorded on this device.").pack(anchor="w", pady=(8, 0))
@@ -553,8 +559,8 @@ class AlertPresenter:
         if self.on_incident_response:
             def respond_selected():
                 selection = rows.curselection()
-                if selection:
-                    self.on_incident_response(text(filtered[selection[0]].get("record_id")))
+                if selection and (record_id := filtered[selection[0]][2]):
+                    self.on_incident_response(record_id)
             response_button = ttk.Button(frame, text="Respond to incident", command=respond_selected, state="disabled")
             response_button.pack(anchor="w", pady=(8, 0))
         if records is None:
@@ -565,44 +571,45 @@ class AlertPresenter:
                        "area": field(item.alert, "area")} for item in reversed(items)]
         else:
             source = list(records)[:MAX_HISTORY]
-        filtered: list[Mapping[str, Any]] = []
+
+        def describe(item: Mapping[str, Any]) -> tuple[str, str, str]:
+            payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else item
+            name = text(payload.get("source_name") or payload.get("source_endpoint"))
+            state = text(item.get("status") or item.get("state"))
+            title = text(payload.get("title")) or "Notification"
+            label = " · ".join(part for part in (title, name, state.replace("_", " ").capitalize()) if part)
+            details_text = "\n\n".join(dict.fromkeys(part for part in (
+                title, name, state.replace("_", " ").capitalize(),
+                text(payload.get("timestamp") or item.get("received_at")), text(payload.get("area")),
+                text(payload.get("body") or payload.get("message")), text(payload.get("description")),
+                text(payload.get("instructions"))) if part))
+            record_id = text(item.get("record_id")) if payload.get("response_incident_id") else ""
+            return label, details_text, record_id
+
+        entries = [(label, body, record_id, body.casefold())
+                   for label, body, record_id in map(describe, source)]
+        filtered: list[tuple[str, str, str, str]] = []
 
         def select(_event: Any = None) -> None:
             selection = rows.curselection()
-            if not selection:
-                return
-            item = filtered[selection[0]]
-            payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else item
+            _label, body, record_id, _search = filtered[selection[0]] if selection else ("", "", "", "")
             if response_button is not None:
-                response_button.configure(state="normal" if payload.get("response_incident_id") and item.get("record_id") else "disabled")
-            value = "\n\n".join(part for part in (
-                text(payload.get("title")), text(item.get("status") or item.get("state")),
-                text(payload.get("source_name") or payload.get("source_endpoint")),
-                text(payload.get("timestamp") or item.get("received_at")), text(payload.get("area")),
-                text(payload.get("body") or payload.get("message")), text(payload.get("description")),
-                text(payload.get("instructions"))) if part)
+                response_button.configure(state="normal" if record_id else "disabled")
             details.configure(state="normal")
             details.delete("1.0", "end")
-            details.insert("1.0", value)
+            details.insert("1.0", body)
             details.configure(state="disabled")
 
         def refresh(*_args: Any) -> None:
-            needle = search.get().casefold()
-            filtered[:] = [item for item in source if needle in text(item).casefold()]
+            needle = search.get().strip().casefold()
+            filtered[:] = [item for item in entries if needle in item[3]]
             rows.delete(0, "end")
-            for item in filtered:
-                payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else item
-                name = payload.get("source_name", "")
-                rows.insert("end", f"[{item.get('status', item.get('state', 'unknown'))}] {name + ' · ' if name else ''}{payload.get('title', 'Notification')}")
             if filtered:
+                rows.insert("end", *(item[0] for item in filtered))
                 rows.selection_set(0)
-                select()
-            else:
-                if response_button is not None:
-                    response_button.configure(state="disabled")
-                details.configure(state="normal")
-                details.delete("1.0", "end")
-                details.configure(state="disabled")
+            count.set(f"{len(filtered)} of {len(source)} notifications" if needle else
+                      f"{len(source)} notification{'s' if len(source) != 1 else ''}")
+            select()
 
         rows.bind("<<ListboxSelect>>", select)
         search.trace_add("write", refresh)
@@ -662,21 +669,49 @@ class _AlertView:
                                side="bottom", anchor="w", pady=(8, 0))
             controls = ttk.Frame(footer)
             controls.pack(side="bottom", fill="x", pady=(12, 0))
-            ttk.Button(controls, text="Details", command=self.show_details).pack(side="left")
-            ttk.Button(controls, text="History", command=presenter.show_history).pack(side="left", padx=8)
+            controls.columnconfigure(2, weight=1)
+            details_button = ttk.Button(controls, text="Details", command=self.show_details)
+            history_button = ttk.Button(controls, text="History", command=presenter.show_history)
             self.read_label = ("I have read this announcement" if text(field(item.alert, "kind")).lower() == "announcement"
                                else "I have read this alert")
             self.ack = ttk.Button(controls, text=self.read_label if item.policy.persistent else "Dismiss",
+                                  style="Accent.TButton",
                                   command=lambda: presenter._respond(item.record_id,
                                       "acknowledged" if item.policy.persistent else "dismissed"))
-            self.ack.pack(side="right")
+
+            def arrange_controls(width: int) -> None:
+                required = sum(button.winfo_reqwidth() for button in (details_button, history_button, self.ack)) + 16
+                stacked = width < required
+                self.ack.grid(row=0, column=0 if stacked else 2, columnspan=3 if stacked else 1,
+                              sticky="e", pady=(0, 6 if stacked else 0))
+                details_button.grid(row=int(stacked), column=0, sticky="w", padx=(0, 8))
+                history_button.grid(row=int(stacked), column=1, sticky="w", padx=(0, 8))
+
+            arrange_controls(760)
+            controls.bind("<Configure>", lambda event: arrange_controls(event.width))
             self.status_var = tk.StringVar()
             self.queue_var = tk.StringVar()
-            self.status_label = ttk.Label(footer, textvariable=self.status_var, wraplength=690)
-            self.status_label.pack(fill="x", pady=(8, 0))
+            messages = ttk.Frame(footer)
+            messages.pack(fill="x")
+            messages.columnconfigure(0, weight=1)
+            self.status_label = ttk.Label(messages, textvariable=self.status_var, wraplength=690)
+            queue_label = ttk.Label(messages, textvariable=self.queue_var, wraplength=690)
+            for row, variable, label in ((0, self.status_var, self.status_label), (2, self.queue_var, queue_label)):
+                label.grid(row=row, column=0, sticky="ew", pady=(4, 0))
+                label.grid_remove()
+
+                def show_message(*_args, variable=variable, label=label):
+                    if variable.get():
+                        label.grid()
+                    else:
+                        label.grid_remove()
+
+                variable.trace_add("write", show_message)
+            wrapped_labels = [self.status_label, queue_label]
             if item.policy.timing_warning:
-                ttk.Label(footer, text=item.policy.timing_warning, wraplength=690).pack(fill="x", pady=(4, 0))
-            ttk.Label(footer, textvariable=self.queue_var, wraplength=690).pack(fill="x")
+                warning = ttk.Label(messages, text=item.policy.timing_warning, wraplength=690)
+                warning.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+                wrapped_labels.append(warning)
             header = ttk.Frame(frame)
             header.pack(fill="x")
             if field(item.alert, "source_name"):
@@ -684,6 +719,8 @@ class _AlertView:
             self.urgency_label = ttk.Label(header,
                 text="URGENT" if item.policy.priority <= 1 else "Regular",
                 font=("Segoe UI", 12, "bold"), wraplength=690)
+            if item.policy.priority <= 1:
+                self.urgency_label.configure(foreground=ERROR)
             self.urgency_label.pack(fill="x", pady=(0, 8))
             marker_label = ttk.Label(header, text=test_marker(item.alert), font=("Segoe UI", 12, "bold"), wraplength=690)
             # Server-rendered weather and announcement designs include the message.
@@ -729,10 +766,12 @@ class _AlertView:
             self.window.protocol("WM_DELETE_WINDOW", self.close_requested)
             self.window.bind("<Escape>", lambda _event: self.close_requested())
             self.window.bind("<Control-d>", lambda _event: self.show_details())
+            wrapped_labels.extend((title, self.urgency_label, marker_label, metadata_label))
+
             def resize(event: Any) -> None:
                 if event.widget is self.window:
                     wrap = max(200, event.width - 56)
-                    for label in (title, self.urgency_label, marker_label, metadata_label, self.status_label):
+                    for label in wrapped_labels:
                         label.configure(wraplength=wrap)
             self.window.bind("<Configure>", resize)
             fit_window(self.window, (760, 640), minimum=(420, 320))

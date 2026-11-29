@@ -100,6 +100,9 @@ def main():
                     root.update()
                     check_control(view.window, view.ack)
                     if not failed:
+                        assert view.image_canvas.winfo_ismapped(), (
+                            scaling, kind, explicit_test, view.status_var.get(), view.window.winfo_geometry(),
+                            view.image_canvas.master.winfo_geometry(), view.ack.master.master.winfo_geometry())
                         check_control(view.window, view.image_canvas)
                     view.close()
         finally:

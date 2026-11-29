@@ -200,6 +200,17 @@ class DownloadTests(unittest.TestCase):
                 updates.launch_update_installer(Path("untrusted.exe"))
             launch.assert_not_called()
 
+    def test_cached_installer_requires_current_size_and_digest(self):
+        metadata = updates.select_release([release()], "1.0.0", owner=OWNER, repo=REPO)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            expected = directory / f"SLL_Update_{metadata['id']}.zip"
+            self.assertIsNone(updates.cached_release(metadata, directory))
+            expected.write_bytes(b"xyz")
+            self.assertIsNone(updates.cached_release(metadata, directory))
+            expected.write_bytes(b"abc")
+            self.assertEqual(updates.cached_release(metadata, directory), expected)
+
     @unittest.skipUnless(os.name == "nt", "Windows OS trust verification")
     def test_unsigned_file_rejected_by_windows(self):
         with tempfile.TemporaryDirectory() as temporary:

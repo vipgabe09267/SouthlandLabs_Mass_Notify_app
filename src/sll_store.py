@@ -14,6 +14,10 @@ from pathlib import Path
 from sll_protocol import timestamp, validate_id, notification_priority, notification_expiry
 
 
+MAX_QUARANTINE_RECORDS = 1000
+MAX_QUARANTINE_PAYLOAD = 64 * 1024
+
+
 class InboxFullError(RuntimeError):
     pass
 
@@ -230,14 +234,18 @@ class Inbox:
         validate_id(namespace, optional=False)
         validate_id(event_id, optional=False)
         validate_id(stream_id)
-        encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-        if len(encoded) > 1024 * 1024:
-            raise ValueError("Rejected notification exceeds quarantine size limit")
+        try:
+            encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        except (ValueError, RecursionError):
+            encoded = json.dumps({"omitted": "Rejected payload could not be stored as JSON."})
         entry_id = hashlib.sha256(json.dumps([namespace, event_id, encoded]).encode()).hexdigest()
+        if len(encoded) > MAX_QUARANTINE_PAYLOAD:
+            encoded = json.dumps({"omitted": "Rejected payload exceeded the storage limit.",
+                                  "sha256": hashlib.sha256(encoded.encode("ascii")).hexdigest()})
         with self._transaction():
             if not self.db.execute("SELECT 1 FROM quarantine WHERE entry_id=?", (entry_id,)).fetchone():
-                if self.db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0] >= 1000:
-                    raise InboxFullError("Rejected notification storage is full; operator review is required")
+                if self.db.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0] >= MAX_QUARANTINE_RECORDS:
+                    self.db.execute("DELETE FROM quarantine WHERE entry_id=(SELECT entry_id FROM quarantine ORDER BY received, entry_id LIMIT 1)")
                 self.db.execute("INSERT INTO quarantine VALUES(?,?,?,?,?,?)",
                                 (entry_id, namespace, event_id, encoded, str(error)[:500], time.time()))
             if stream_id:
