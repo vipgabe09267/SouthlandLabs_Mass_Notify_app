@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.16 - 2026-12-16
+
+- Show the incident severity, operation, sender and language supplied by the PBX. Critical and warning incidents now get urgent presentation even when the announcement itself is marked advisory.
+- Show the participant's published updates in **Respond to incident**. Add an optional 500-character note, protect unconfirmed notes with Windows DPAPI, and clear the saved note after confirmation.
+- Open the same saved History from popups, Settings and the tray. Search older pages, find unconfirmed responses, and distinguish drills and local read status.
+- Keep long headings and weather areas in the scrollable message. Include them in the written fallback when an image fails.
+- Use a matching installed Piper voice for incident language variants. Keep the selected voice when there is no match.
+- Use the server's unchanged-feed check on continuous polling, honor the reconnect setting after polling failures, and accept single-line streaming records up to the existing event limit.
+
 ## 1.0.15-beta - 2026-11-28
 
 - Open Settings on PBX connections, with dedicated tabs for sound, speech, and app preferences. Test saved connections without applying pending edits. Improve keyboard scrolling, History search, and alert actions on narrow windows.

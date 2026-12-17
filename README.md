@@ -6,13 +6,13 @@
 
 **Live announcements and weather alerts for Windows desktops.**
 
-[Download 1.0.15-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.15-beta/SLL_Mass_Notify_Installer.exe) | [Release notes](CHANGELOG.md) | [Project website](https://southlandlabs.dev/projects/mass-notify/app) | [Build checks](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/actions/workflows/ci.yml)
+[Download 1.0.16](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.16/SLL_Mass_Notify_Installer.exe) | [Release notes](CHANGELOG.md) | [Project website](https://southlandlabs.dev/projects/mass-notify/app) | [Build checks](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/actions/workflows/ci.yml)
 
 </div>
 
 The Windows receiver for [Southland Labs Mass Notify Server](https://southlandlabs.dev/projects/mass-notify/server). It displays new notifications from your configured PBX and can read announcements and weather alerts aloud using local Piper speech.
 
-**1.0.15-beta** puts PBX setup first, gives sound and speech their own Settings tab, and makes alert actions easier to reach on narrow windows. It also prevents saved passwords from following a profile to a different PBX and keeps written alerts available when their images fail.
+**1.0.16** shows incident updates, lets you add a note to your response and makes unconfirmed responses easier to find in History. Critical and warning incidents now display as urgent even when the announcement priority is advisory.
 
 ## Install or upgrade
 
@@ -43,13 +43,13 @@ The release has one uploaded asset: the installer EXE, approximately **154 MiB**
 
 Announcements expire within ten minutes of publication, or earlier if the sender specifies a deadline. Weather alerts retain their published expiry. Routine messages have one **Dismiss** action; persistent alerts use **I have read this alert**, recorded locally. Closing or dismissing a popup does not submit a human response or close a server incident.
 
-An incident response is confirmed only after the PBX accepts it. Unconfirmed requests remain available in History for a deliberate **Retry** using the same request ID. Human responses are never retried automatically.
+**Respond to incident** checks your assignment, shows your published updates newest first, and accepts an optional note of up to 500 characters. A response is confirmed only after the PBX returns the matching response and note. Use **History > Unconfirmed only** to find a saved request. **Retry** sends the same request ID, response and note. Windows DPAPI protects the pending note locally. Confirmation clears it from the retry record. Human responses are never retried automatically.
 
 ## Speech and voices
 
 In **Settings > Sound and speech**, use **Read announcements and alerts aloud (Piper)** to enable speech and select a voice. **English (US) / Lessac / low** is included and enabled by default.
 
-Seven voices are optional downloads: Amy low, Lessac medium, Ryan low, French Siwis medium, German Thorsten low, Portuguese (Brazil) Faber medium, and Spanish Davefx medium. Select a voice and choose **Download voice**; progress and cancellation are available. Each optional voice is about **60 MiB**. Voices change pronunciation, not the message's language.
+Seven voices are optional downloads. Choose Amy low, Lessac medium, Ryan low, French Siwis medium, German Thorsten low, Portuguese (Brazil) Faber medium, or Spanish Davefx medium and select **Download voice**. Each optional voice is about **60 MiB**. You can cancel during download. When an incident specifies a language, the app prefers an installed voice for that language. Otherwise it uses your selected voice. It never translates the message or downloads voices automatically.
 
 - **Test voice** reads a sample using the selected installed voice, without a chime or PBX connection.
 - **Play sound** previews only the selected notification chime.
@@ -77,7 +77,7 @@ Update downloads are optional and disabled by default. Downloaded installers are
 Existing Basic authentication, endpoint paths, payload schema **1**, and SSE protocol **2** remain unchanged. Authenticated polling, streaming, and receipt requests include these legacy protocol header names:
 
 ```http
-X-SLS-Client-Version: 1.0.15-beta
+X-SLS-Client-Version: 1.0.16
 X-SLS-Payload-Schema: 1
 X-SLS-SSE-Protocol: 2
 ```
@@ -90,7 +90,7 @@ Receipts require `ok: true` and the matching published event ID. Temporary failu
 
 **Labs: authenticated images** is disabled by default per profile. It requires explicit `image_authentication: "desktop_basic"`, the exact event ID, and the same HTTPS origin, port, and `/api/sipnotify/desktop/media` path. Authenticated redirects are blocked; ordinary images never receive Basic credentials. Image downloads are limited to 5 MiB and bounded PNG, JPEG, GIF, and WebP decoding.
 
-Compatibility fixtures cover the PBX `0.1.8-beta` desktop and incident contracts. Authenticated images require a qualified matching server deployment. Enrollment, panic activation, fleet administration, incident updates, and all-clear retain their separate authorized contracts; the client does not infer them from message wording.
+Compatibility checks cover the [server 0.2.4-beta desktop contract](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/tree/94d7b51751aa597cb608e22907336639a7483e77). Initial messages, updates, escalations and all-clears remain independent announcements. An all-clear never silently dismisses an earlier notification. Operators manage enrollment, incident dispatch and the fleet on the PBX. Panic activation uses a separate enrollment and protocol.
 
 </details>
 
@@ -117,7 +117,7 @@ python tools/prepare_workspace_python.py
 
 The headless build runs automated tests and package checks without visible windows. The second command runs native Settings, setup, delivery, and notification checks on a private Windows desktop without taking focus. Logs are written under `build/isolated-ui/`. Omit `-Headless` for the standard build's desktop checks; it cannot be combined with `-Release`.
 
-**1.0.15-beta validation:** 478 automated tests, private Windows UI checks at 100-200% scaling, packaged speech and installer checks, and an in-place upgrade from 1.0.14-beta on Windows 11. The automated speech checks validate complete Piper output with simulated device completion and silent playback.
+**1.0.16 validation** covers 493 automated tests, the server's desktop contract and private Windows UI checks at 100–200% scaling. See [validation details](VALIDATION.md) for scope, build commands and manual checks.
 
 Package verification checks the executable version and Southland Labs metadata, source bytecode, complete file inventories, bundled runtime libraries, and installer payload. Windows version resources come from `src/sll_version.py`. Run dependency checks with `python tools/audit_build_dependencies.py` and unit tests with `.\.venv-build\Scripts\python.exe -m unittest discover -v`.
 
@@ -140,7 +140,7 @@ For managed installs, run setup elevated with `--silent --accept-terms`. Optiona
 
 If an upgrade is interrupted, rerun setup. Recovery validates the protected journal, owned files, shortcut snapshots, and uninstall registration before restoring prior state. Modified or unowned files are retained for administrator review.
 
-This release is an **unsigned beta**. Production deployment requires publisher signing and clean-machine installation, upgrade, rollback, and uninstall qualification. Signed builds require `-Release`, `-SignTool`, `-CertificateThumbprint`, `-TrustedSignerSha256`, and `-TimestampUrl`. The build requires the reviewed Python 3.14.10 runtime with OpenSSL 3.5.9 and checks the exact dependency lock. Signed packages include a catalog for `Get-AuthenticodeSignature` and `Test-FileCatalog` verification.
+The Windows installer for 1.0.16 is **unsigned**. Windows may show an unknown publisher warning. Before managed deployment, sign the package and test installation, upgrade, rollback and removal on a clean machine. Signed builds require `-Release`, `-SignTool`, `-CertificateThumbprint`, `-TrustedSignerSha256`, and `-TimestampUrl`. The build requires the reviewed Python 3.14.10 runtime with OpenSSL 3.5.9 and checks the exact dependency lock. Signed packages include a catalog for `Get-AuthenticodeSignature` and `Test-FileCatalog` verification.
 
 </details>
 

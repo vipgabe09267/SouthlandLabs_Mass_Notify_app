@@ -47,7 +47,7 @@ from sll_speech import NotificationAudio, DEFAULT_VOICE, VOICES, safe_voice
 from sll_voices import VoiceDownloads, voice_available
 from sll_tray import TrayIcon
 from sll_system_events import RecoverySignals
-from sll_incidents import IncidentClient, IncidentResponseWindow, response_incident
+from sll_incidents import IncidentClient, IncidentResponseWindow, response_incident, incident_locale
 
 try:
     from PIL import Image, ImageTk
@@ -77,13 +77,16 @@ DELIVERY_LIVE = "live_sse"
 PBX_LIVE_PATH = "/api/sipnotify/desktop/stream"
 PBX_RECENT_PATH = "/api/sipnotify/desktop"
 PBX_ACK_PATH = "/api/sipnotify/desktop/ack"
+# Up to 250 updates of 500 characters, possibly JSON-escaped surrogate pairs.
+INCIDENT_RESPONSE_BYTES = 2 * 1024 * 1024
 SSE_CONNECT_TIMEOUT_SECONDS = 25
 SSE_TEST_TIMEOUT_SECONDS = 12
 SSE_READ_TIMEOUT_SECONDS = 60
 ANNOUNCEMENT_MAX_AGE_SECONDS = 10 * 60
 DELIVERY_PAUSE_SECONDS = 5
-SSE_MAX_LINE_BYTES = 64 * 1024
 SSE_MAX_EVENT_BYTES = 512 * 1024
+# The server writes the entire JSON event as a single data line.
+SSE_MAX_LINE_BYTES = SSE_MAX_EVENT_BYTES
 RECENT_EVENT_ID_LIMIT = 100
 RECONNECT_BACKOFF_SECONDS = (1, 2, 5, 10, 20, 30)
 FAULT_NOTIFY_SECONDS = 5 * 60
@@ -929,6 +932,10 @@ class AlertData:
     created_at: str = ""
     delivery_expires_at: str = ""
     response_incident_id: str = ""
+    incident_kind: str = ""
+    incident_sequence: int = 0
+    incident_locale: str = ""
+    sender: str = ""
     source_name: str = ""
     source_namespace: str = ""
     instructions: str = ""
@@ -1026,6 +1033,12 @@ def extract_alert(data: object, raw_text: str) -> AlertData:
         title = "Southland Labs Mass Notify"
 
     test_only = is_test(source)
+    response_id = response_incident(source)
+    # Server incident operations are independent announcements. Their sequence
+    # must never drive the legacy revision/cancellation mechanism.
+    incident = source["incident"] if response_id else {}
+    if incident:
+        severity = incident["severity"]
 
     fingerprint_source = "|".join(
         [
@@ -1085,7 +1098,11 @@ def extract_alert(data: object, raw_text: str) -> AlertData:
         display_timeout_seconds=source.get("display_timeout_seconds") if isinstance(source, dict) else None,
         display_expires_at=safe_string(source.get("display_expires_at", "")) if isinstance(source, dict) else "",
         created_at=safe_string(source.get("created_at", "")) if isinstance(source, dict) else "",
-        response_incident_id=response_incident(source),
+        response_incident_id=response_id,
+        incident_kind=incident.get("kind", ""),
+        incident_sequence=incident.get("sequence", 0),
+        incident_locale=incident_locale(incident.get("language_variant")),
+        sender=bounded_text(source.get("sender", ""), 80) if isinstance(source, dict) else "",
         instructions=bounded_text(source.get("instructions", ""), 131072) if isinstance(source, dict) else "",
         message_type=bounded_text(source.get("message_type", ""), 80) if isinstance(source, dict) else "",
         beep=wants_beep(source.get("beep", True)) if isinstance(source, dict) else True,
@@ -1389,7 +1406,7 @@ def alert_expiry(alert: AlertData) -> float | None:
 def fetch_endpoint(
     endpoint: str,
     auth_headers: dict[str, str] | None = None,
-    *, include_server_time: bool = False,
+    *, include_server_time: bool = False, response_headers: dict | None = None,
 ):
     headers = {
         "Accept": "application/json",
@@ -1405,6 +1422,10 @@ def fetch_endpoint(
         with opener.open(request, timeout=10) as response:
             content_type = response.headers.get("Content-Type", "")
             server_date = response.headers.get("Date", "")
+            if response_headers is not None:
+                etag = response.headers.get("ETag", "")
+                if re.fullmatch(r'"sls-feed-v1-[0-9a-f]{64}"', etag):
+                    response_headers["ETag"] = etag
             with SocketDeadline(response_socket(response), 10):
                 raw_bytes = response.read(1024 * 1024 + 1)
     except urllib.error.HTTPError as exc:
@@ -1935,7 +1956,7 @@ class SettingsWindow:
                                   state="readonly", width=24)
         voice_combo.grid(row=7, column=0, columnspan=4, sticky="ew")
         voice_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_voice_controls())
-        ttk.Label(audio, text="Offline speech after the sound. Voice selection does not translate messages.",
+        ttk.Label(audio, text="Incident messages use a matching installed voice when the PBX specifies a language. Other messages use your selected voice.",
                   style="Hint.TLabel", wraplength=400).grid(row=9, column=0, columnspan=4, sticky="w", pady=(6, 0))
         voice_actions = ttk.Frame(audio, style="Panel.TFrame")
         voice_actions.grid(row=8, column=0, columnspan=4, sticky="w", pady=(8, 0))
@@ -2619,9 +2640,11 @@ class EndpointTransportWorker:
                     return
                 if self.authenticated_this_attempt:
                     backoff_index = 0
-                message = f"{name}: connection interrupted; reconnecting automatically."
+                reconnect = bool(self.endpoint_cfg.get("reconnect_automatically", True))
+                message = (f"{name}: connection interrupted. Reconnecting automatically." if reconnect else
+                           f"{name}: connection interrupted. Select Reconnect to resume.")
                 self._fault(message, recoverable=True)
-                if not bool(self.endpoint_cfg.get("reconnect_automatically", True)):
+                if not reconnect:
                     self._status("DISCONNECTED", message)
                     self.stop_event.wait()
                     return
@@ -2639,6 +2662,7 @@ class EndpointTransportWorker:
         """Drain cursor pages while connected; discard every fresh baseline."""
         baseline = LiveSnapshotBaseline()
         cursor = ""
+        validator = ""
         seen_cursors = set()
         last_poll = None
         poll_interval = 5.0
@@ -2661,8 +2685,15 @@ class EndpointTransportWorker:
                     baseline.reset()
                     seen_cursors.clear()
                 try:
+                    headers = endpoint_auth_headers(self.endpoint_cfg)
+                    # A validator represents only the previous complete page
+                    # for this worker. Never send it on baselines or reconnect.
+                    if cursor and validator:
+                        headers["If-None-Match"] = validator
+                    received_headers = {}
+                    validator = ""
                     data, _raw, server_time = fetch_endpoint(pbx_recent_url(self.endpoint_cfg, cursor, limit=page_limit),
-                        endpoint_auth_headers(self.endpoint_cfg), include_server_time=True)
+                        headers, include_server_time=True, response_headers=received_headers)
                 except ResponseTooLargeError:
                     if page_limit == 1:
                         raise
@@ -2734,6 +2765,8 @@ class EndpointTransportWorker:
                         continue
                     if next_cursor is not None:
                         cursor = next_cursor
+                        if not has_more and not reset:
+                            validator = received_headers.get("ETag", "")
                     last_poll = time.monotonic()
                 if has_more:
                     seen_cursors.add(cursor)
@@ -2761,6 +2794,7 @@ class EndpointTransportWorker:
             except Exception as exc:
                 baseline.reset()
                 cursor = ""
+                validator = ""
                 last_poll = None
                 seen_cursors.clear()
                 if generation != self.auth_generation:
@@ -2769,6 +2803,12 @@ class EndpointTransportWorker:
                 if not self._is_current():
                     return
                 self.app.inbox.expire_active(profile_namespace(self.endpoint_cfg), include_displayed=False)
+                if not self.endpoint_cfg.get("reconnect_automatically", True):
+                    message = f"{name}: polling interrupted. Select Reconnect to resume."
+                    self._fault(message)
+                    self._status("DISCONNECTED", message)
+                    self.stop_event.wait()
+                    return
                 self._fault(f"{name}: live polling interrupted; reconnecting automatically.", recoverable=True)
                 self._status("RECONNECTING", f"{name}: live polling interrupted; missed messages will be skipped")
                 delay = exc.retry_after if isinstance(exc, RateLimitedError) else 15.0
@@ -3098,6 +3138,7 @@ class MassNotifyApp:
             cancel_audio=self.notification_audio.cancel,
             image_loader=self.load_alert_image,
             on_incident_response=self.show_incident_response,
+            history_loader=self.inbox.history_page,
             can_display=self.can_display_record,
             on_discarded=self._scheduled_records.discard)
         self.tray = TrayIcon(
@@ -3171,8 +3212,7 @@ class MassNotifyApp:
     def alert_acknowledged(self, record_id: str, response: str) -> None:
         if not record_id.startswith("preview-"):
             if response in {"acknowledged", "safe", "need_help", "evacuated"}:
-                # The published API supports device receipts only. This is a
-                # local read acknowledgment, subject to normal history retention.
+                # Only the separate participant dialog submits a human response.
                 self.inbox.mark(record_id, "acknowledged")
             else:
                 self.inbox.mark(record_id, response if response in Inbox.TERMINAL else "dismissed")
@@ -3278,7 +3318,7 @@ class MassNotifyApp:
                     self.ui_queue.put(("fault", (key, fault["token"])))
 
     def show_history(self) -> None:
-        self.presenter.show_history(self.inbox.history())
+        self.presenter.show_history()
 
     def show_incident_response(self, record_id: str) -> None:
         record = self.inbox.record(record_id)
@@ -3322,20 +3362,25 @@ class MassNotifyApp:
                        "User-Agent": f"{APP_SHORT_NAME}/{APP_VERSION}",
                        **endpoint_auth_headers(profile), **desktop_client_headers()}
             req = urllib.request.Request(normalize_pbx_address(profile["endpoint"]) + path,
-                data=json.dumps(body).encode("utf-8") if body is not None else None,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None,
                 headers=headers, method=method)
             try:
                 with open_http_request(req, timeout=10, same_origin=True) as response:
                     with SocketDeadline(response_socket(response), 10):
-                        raw = response.read(256 * 1024 + 1)
+                        raw = response.read(INCIDENT_RESPONSE_BYTES + 1)
             except urllib.error.HTTPError as exc:
+                if exc.code in (400, 403) and method == "GET":
+                    exc.close()
+                    raise ApiError("The PBX did not confirm a participant assignment for this desktop.") from exc
                 raise_http_status(exc)
-            if len(raw) > 256 * 1024:
+            if len(raw) > INCIDENT_RESPONSE_BYTES:
                 raise StreamProtocolError("Incident response exceeds the safety limit")
             current_profile()
             return json.loads(raw.decode("utf-8"))
 
-        client = IncidentClient(request, self.inbox, record["namespace"], profile["username"], identifier)
+        client = IncidentClient(request, self.inbox, record["namespace"], profile["username"], identifier,
+                                protect=_protect_with_dpapi, unprotect=_unprotect_with_dpapi,
+                                preflight=current_profile, expected_test=record["payload"].get("test_only"))
         windows[key] = IncidentResponseWindow(self.root, client)
 
     def show_health(self) -> None:
@@ -3348,10 +3393,14 @@ class MassNotifyApp:
                                  + (" Check both clocks; absolute expiry can be affected." if abs(skew) >= 120 else ""))
         with self.faults_lock:
             lines.extend(str(fault["message"]) for fault in self.faults.values())
-        lines.append("Inbox: " + json.dumps(self.inbox.statistics()))
+        counts = self.inbox.statistics()
+        lines.insert(0, f"{APP_DISPLAY_NAME} {APP_VERSION}\n{self.status_text}")
+        lines.append("Inbox\n" + "\n".join(
+            f"{key.replace('_', ' ').capitalize()}: {value}" for key, value in sorted(counts.items())))
         for rejected in self.inbox.quarantined():
             lines.append(f"Rejected notification {rejected['event_id']}: {rejected['error']}")
-        lines.append("Receipt ACKs retry automatically. Dismiss/read controls are local. Use 'Respond to incident' for explicit PBX human responses; unconfirmed responses require a deliberate retry.")
+        lines.append("Delivery receipts retry automatically. Dismiss and read actions stay on this device. "
+                     "To retry an incident response, open History and select Unconfirmed only.")
         cfg = self.get_config()
         if cfg.get("downloaded_update_tag"):
             lines.append(f"Update {cfg['downloaded_update_tag']} downloaded for administrator review: {cfg.get('downloaded_update_path', '')}")
@@ -3905,6 +3954,7 @@ class MassNotifyApp:
                                     isinstance(payload, dict)
                                     and payload.get("ok") is True
                                     and safe_string(payload.get("transport")) == DELIVERY_LIVE
+                                    and payload.get("protocol_version", 2) == 2
                                 )
                                 if not handshake_ok:
                                     break

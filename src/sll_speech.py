@@ -26,6 +26,18 @@ from sll_playback import SpeechPlayback
 MAX_TEXT = 2000
 MAX_SPEECH_SECONDS = 120
 SYNTHESIS_TIMEOUT = 60
+
+
+def incident_voice(alert, preferred, resolve):
+    """Use an installed language match only for a PBX-specified incident locale."""
+    language = str(field(alert, "incident_locale")).partition("-")[0]
+    if language and preferred.partition("_")[0] != language:
+        for candidate in VOICES:
+            if candidate.partition("_")[0] == language and resolve(candidate) == candidate:
+                return candidate
+    return resolve(preferred)
+
+
 def announcement_text(alert) -> str:
     kind = str(field(alert, "kind")).lower()
     if kind not in {"announcement", "alert"}:
@@ -285,7 +297,8 @@ class NotificationAudio:
                 text = announcement_text(job.alert)
                 with self._condition:
                     speak = self._speech_enabled(job) and bool(text) and self._valid(job)
-                    voice = self._resolve_voice(job.voice or self._voice)
+                    voice = (self._resolve_voice(job.voice) if job.voice else
+                             incident_voice(job.alert, self._voice, self._resolve_voice))
                     job.voice = voice
                 if speak:
                     preparing = True

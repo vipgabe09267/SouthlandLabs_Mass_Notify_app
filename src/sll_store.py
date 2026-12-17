@@ -42,6 +42,7 @@ class Inbox:
         self.max_pending = max_pending
         self.db = sqlite3.connect(str(path), timeout=10, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("casefold", 1, str.casefold, deterministic=True)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -76,6 +77,7 @@ class Inbox:
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE notifications ADD COLUMN {name} {definition}")
             self.db.execute("CREATE INDEX IF NOT EXISTS inbox_priority ON notifications(state,priority DESC,retry_after,received)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS inbox_history ON notifications(received DESC,record_id)")
             self.db.execute("CREATE INDEX IF NOT EXISTS inbox_incident ON notifications(namespace,incident_id,revision)")
             self.db.execute("CREATE TABLE IF NOT EXISTS cursors(namespace TEXT PRIMARY KEY,stream_id TEXT NOT NULL DEFAULT '',event_id TEXT NOT NULL DEFAULT '')")
             self.db.execute("""CREATE TABLE IF NOT EXISTS receipts(record_id TEXT PRIMARY KEY,
@@ -98,7 +100,10 @@ class Inbox:
             # human-response retries are separate from the automatic ACK outbox.
             self.db.execute("""CREATE TABLE IF NOT EXISTS human_response_requests (
                 request_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, incident_id TEXT NOT NULL,
-                response TEXT NOT NULL, created REAL NOT NULL, confirmed REAL)""")
+                response TEXT NOT NULL, created REAL NOT NULL, confirmed REAL,
+                protected_note TEXT NOT NULL DEFAULT '')""")
+            if "protected_note" not in {row[1] for row in self.db.execute("PRAGMA table_info(human_response_requests)")}:
+                self.db.execute("ALTER TABLE human_response_requests ADD COLUMN protected_note TEXT NOT NULL DEFAULT ''")
             self.db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_pending_human_response
                 ON human_response_requests(namespace,incident_id) WHERE confirmed IS NULL""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS quarantine (
@@ -374,13 +379,32 @@ class Inbox:
             rows = self.db.execute("SELECT * FROM notifications WHERE instr(lower(payload),lower(?))>0 ORDER BY received DESC LIMIT ?", (query[:200], max(1, min(limit, 1000)))).fetchall()
         return [self._decode(row) for row in rows]
 
+    def history_page(self, query: str = "", *, offset: int = 0, pending_only: bool = False, limit: int = 100):
+        """Search retained records, including retries older than the first page."""
+        limit = max(1, min(limit, 200))
+        needle = query.strip()[:200].casefold()
+        with self.lock:
+            rows = self.db.execute("""SELECT n.*, pending.request_id IS NOT NULL AS unconfirmed
+                FROM notifications AS n LEFT JOIN human_response_requests AS pending
+                  ON pending.namespace=n.namespace AND pending.confirmed IS NULL
+                  AND pending.incident_id=json_extract(n.payload,'$.response_incident_id')
+                WHERE (NOT ? OR pending.request_id IS NOT NULL)
+                  AND (?='' OR instr(casefold(n.state || ' ' ||
+                      CASE WHEN json_extract(n.payload,'$.test_only')=1 THEN 'test ' ELSE '' END ||
+                      json_extract(n.payload,'$.title','$.message','$.body','$.description','$.instructions',
+                                   '$.area','$.source_name','$.sender','$.severity','$.incident_kind',
+                                   '$.incident_locale','$.timestamp')),?)>0)
+                ORDER BY n.received DESC,n.record_id LIMIT ? OFFSET ?""",
+                (pending_only, needle, needle, limit+1, max(0, offset))).fetchall()
+        return [self._decode(row) for row in rows[:limit]], len(rows) > limit
+
     def pending_human_response(self, namespace: str, incident_id: str) -> dict | None:
         with self.lock:
-            row = self.db.execute("""SELECT request_id,response FROM human_response_requests
+            row = self.db.execute("""SELECT request_id,response,protected_note FROM human_response_requests
                 WHERE namespace=? AND incident_id=? AND confirmed IS NULL""", (namespace, incident_id)).fetchone()
             return dict(row) if row else None
 
-    def begin_human_response(self, namespace: str, incident_id: str, response: str) -> dict:
+    def begin_human_response(self, namespace: str, incident_id: str, response: str, *, protected_note: str = "") -> dict:
         from sll_incidents import incident_id as validate_incident_id, RESPONSES
         validate_incident_id(incident_id)
         if response not in RESPONSES:
@@ -388,19 +412,20 @@ class Inbox:
         with self._transaction():
             pending = self.pending_human_response(namespace, incident_id)
             if pending:
-                if pending["response"] != response:
+                if pending["response"] != response or pending["protected_note"] != protected_note:
                     raise ValueError("Retry the saved unconfirmed response before choosing a different response")
                 return pending
             if self.db.execute("SELECT COUNT(*) FROM human_response_requests WHERE confirmed IS NULL").fetchone()[0] >= 1000:
                 raise InboxFullError("Unconfirmed human-response storage is full; review Health")
             request_id = secrets.token_hex(16)
-            self.db.execute("""INSERT INTO human_response_requests(request_id,namespace,incident_id,response,created)
-                VALUES(?,?,?,?,?)""", (request_id, namespace, incident_id, response, time.time()))
-            return {"request_id": request_id, "response": response}
+            self.db.execute("""INSERT INTO human_response_requests(request_id,namespace,incident_id,response,created,protected_note)
+                VALUES(?,?,?,?,?,?)""", (request_id, namespace, incident_id, response, time.time(), protected_note))
+            return {"request_id": request_id, "response": response, "protected_note": protected_note}
 
     def confirm_human_response(self, request_id: str) -> None:
         with self._transaction():
-            self.db.execute("UPDATE human_response_requests SET confirmed=? WHERE request_id=?", (time.time(), request_id))
+            self.db.execute("UPDATE human_response_requests SET confirmed=?, protected_note='' WHERE request_id=?",
+                            (time.time(), request_id))
 
     def statistics(self) -> dict:
         with self.lock:

@@ -47,6 +47,7 @@ Invoke-NativeChecked -Executable $buildPython -Arguments @('-m', 'unittest', 'di
 if (-not $Headless) {
     Invoke-NativeChecked -Executable $buildPython -Arguments @('tools/smoke_setup_runtime.py')
     Invoke-NativeChecked -Executable $buildPython -Arguments @('tools/smoke_window_layout.py')
+    Invoke-NativeChecked -Executable $buildPython -Arguments @('tools/smoke_incident_workflow.py')
     Invoke-NativeChecked -Executable $buildPython -Arguments @('tools/smoke_notification_delivery.py')
     Invoke-NativeChecked -Executable $buildPython -Arguments @('tools/smoke_announcement_layout.py')
 } else { Write-Warning 'Headless development build: desktop UI smoke checks were skipped.' }
