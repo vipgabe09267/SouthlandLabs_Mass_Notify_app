@@ -20,6 +20,7 @@ from typing import Any, Callable, Iterable, Mapping
 from sll_protocol import notification_priority, notification_expiry, wants_beep
 from sll_windowing import fit_window
 from sll_theme import configure_theme, configure_text, ERROR, SURFACE
+from sll_incidents import INCIDENT_KINDS
 
 
 LOG = logging.getLogger(__name__)
@@ -104,6 +105,24 @@ def parse_timestamp(value: Any) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(timezone.utc)
+
+
+def incident_summary(alert: Any) -> str:
+    kind = INCIDENT_KINDS.get(field(alert, "incident_kind"))
+    if not kind:
+        return ""
+    return " · ".join(filter(None, (kind, text(field(alert, "severity")).capitalize(),
+                                     text(field(alert, "incident_locale")))))
+
+
+def history_timestamp(item: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+    received = item.get("received")
+    if isinstance(received, (float, int)):
+        try:
+            return datetime.fromtimestamp(received).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        except (OverflowError, ValueError, OSError):
+            pass
+    return text(payload.get("timestamp") or item.get("received_at"))
 
 
 @dataclass(frozen=True)
@@ -225,6 +244,7 @@ class AlertPresenter:
                  can_display: Callable[[str], bool] | None = None,
                  on_discarded: Callable[[str], Any] | None = None,
                  on_incident_response: Callable[[str], Any] | None = None,
+                 history_loader: Callable[..., Any] | None = None,
                  max_pending: int = MAX_PENDING) -> None:
         self.root = root
         self.on_displayed = on_displayed
@@ -246,6 +266,7 @@ class AlertPresenter:
         self._closed = False
         self._critical_active = threading.Event()
         self.on_incident_response = on_incident_response
+        self.history_loader = history_loader
         self._draining = False
         self._audio_priority: int | None = None
         self._audio_until = 0.0
@@ -535,35 +556,48 @@ class AlertPresenter:
         self._history_window = window
         window.title("Southland Labs Mass Notify — Notification history")
         configure_theme(window)
+        if self.visible:
+            window.attributes("-topmost", True)
         fit_window(window, (850, 600), minimum=(420, 300))
         frame = ttk.Frame(window, padding=12)
         frame.pack(fill="both", expand=True)
         search = tk.StringVar()
-        ttk.Label(frame, text="Search notification history").pack(anchor="w")
+        loader = self.history_loader if records is None else None
+        pending_only = tk.BooleanVar()
+        toolbar = ttk.Frame(frame)
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="Search history").pack(side="left")
+        if loader:
+            ttk.Checkbutton(toolbar, text="Unconfirmed only", variable=pending_only).pack(side="right")
         entry = ttk.Entry(frame, textvariable=search)
         entry.pack(fill="x", pady=(4, 8))
+        footer = ttk.Frame(frame)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        navigation = ttk.Frame(frame)
+        navigation.pack(side="bottom", fill="x", pady=(6, 0))
         results = ttk.Frame(frame)
         results.pack(fill="both", expand=True)
-        rows = tk.Listbox(results, height=8, exportselection=False)
+        rows = tk.Listbox(results, height=3, exportselection=False)
         scrollbar = ttk.Scrollbar(results, command=rows.yview)
         rows.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         rows.pack(fill="both", expand=True)
         count = tk.StringVar()
-        ttk.Label(frame, textvariable=count).pack(anchor="w", pady=(4, 0))
-        details = ScrolledText(frame, wrap="word", height=9, font="TkTextFont")
+        ttk.Label(navigation, textvariable=count).pack(side="left")
+        details = ScrolledText(frame, wrap="word", height=3, font="TkTextFont")
         configure_text(details)
         details.pack(fill="both", expand=True, pady=(8, 0))
-        ttk.Label(frame, text="Responses shown here are recorded on this device.").pack(anchor="w", pady=(8, 0))
         response_button = None
         if self.on_incident_response:
             def respond_selected():
                 selection = rows.curselection()
                 if selection and (record_id := filtered[selection[0]][2]):
                     self.on_incident_response(record_id)
-            response_button = ttk.Button(frame, text="Respond to incident", command=respond_selected, state="disabled")
-            response_button.pack(anchor="w", pady=(8, 0))
-        if records is None:
+            response_button = ttk.Button(footer, text="Respond to incident", command=respond_selected, state="disabled")
+            response_button.pack(side="left")
+        if loader:
+            source = []
+        elif records is None:
             items = list(self.history) + list(self.pending.values()) + [view.item for view in self.visible.values()]
             source = [{"record_id": item.record_id, "title": field(item.alert, "title"),
                        "body": field(item.alert, "body") or field(item.alert, "description"),
@@ -577,22 +611,28 @@ class AlertPresenter:
             name = text(payload.get("source_name") or payload.get("source_endpoint"))
             state = text(item.get("status") or item.get("state"))
             title = text(payload.get("title")) or "Notification"
-            label = " · ".join(part for part in (title, name, state.replace("_", " ").capitalize()) if part)
+            marker = "TEST" if payload.get("test_only") or explicit_test_mode(payload) is True else ""
+            pending = "Unconfirmed" if item.get("unconfirmed") else ""
+            summary = incident_summary(payload)
+            stamp = history_timestamp(item, payload)
+            sender = text(payload.get("sender"))
+            label = " · ".join(part for part in (pending, marker, summary, title, name, stamp) if part)
             details_text = "\n\n".join(dict.fromkeys(part for part in (
-                title, name, state.replace("_", " ").capitalize(),
-                text(payload.get("timestamp") or item.get("received_at")), text(payload.get("area")),
+                marker, summary, title, name, ("From " + sender) if sender else "", stamp,
+                ("Local status: " + state.replace("_", " ")) if state else "",
+                "Incident response unconfirmed" if pending else "", text(payload.get("area")),
                 text(payload.get("body") or payload.get("message")), text(payload.get("description")),
                 text(payload.get("instructions"))) if part))
             record_id = text(item.get("record_id")) if payload.get("response_incident_id") else ""
             return label, details_text, record_id
 
-        entries = [(label, body, record_id, body.casefold())
-                   for label, body, record_id in map(describe, source)]
-        filtered: list[tuple[str, str, str, str]] = []
+        filtered: list[tuple[str, str, str]] = []
+        offset = 0
+        page_size = 100
 
         def select(_event: Any = None) -> None:
             selection = rows.curselection()
-            _label, body, record_id, _search = filtered[selection[0]] if selection else ("", "", "", "")
+            _label, body, record_id = filtered[selection[0]] if selection else ("", "", "")
             if response_button is not None:
                 response_button.configure(state="normal" if record_id else "disabled")
             details.configure(state="normal")
@@ -600,19 +640,33 @@ class AlertPresenter:
             details.insert("1.0", body)
             details.configure(state="disabled")
 
-        def refresh(*_args: Any) -> None:
+        def refresh(start=0) -> None:
+            nonlocal offset, source
             needle = search.get().strip().casefold()
-            filtered[:] = [item for item in entries if needle in item[3]]
+            if loader:
+                offset = max(start, 0)
+                source, more = loader(needle, offset=offset, pending_only=pending_only.get(), limit=page_size)
+                previous.configure(state="normal" if offset else "disabled")
+                following.configure(state="normal" if more else "disabled")
+            filtered[:] = [(label, body, record_id)
+                           for label, body, record_id in map(describe, source) if loader or needle in body.casefold()]
             rows.delete(0, "end")
             if filtered:
                 rows.insert("end", *(item[0] for item in filtered))
                 rows.selection_set(0)
-            count.set(f"{len(filtered)} of {len(source)} notifications" if needle else
-                      f"{len(source)} notification{'s' if len(source) != 1 else ''}")
+            count.set(f"{offset+1}–{offset+len(filtered)}" if filtered else "No matches")
             select()
 
+        if loader:
+            following = ttk.Button(navigation, text="Next", command=lambda: refresh(offset + page_size))
+            previous = ttk.Button(navigation, text="Previous", command=lambda: refresh(offset - page_size))
+            following.pack(side="right")
+            previous.pack(side="right", padx=6)
+            ttk.Button(footer, text="Refresh", command=lambda: refresh(offset)).pack(side="right")
+            pending_only.trace_add("write", lambda *_: refresh())
         rows.bind("<<ListboxSelect>>", select)
-        search.trace_add("write", refresh)
+        search.trace_add("write", lambda *_: refresh())
+        window.bind("<Escape>", lambda _event: window.destroy())
         refresh()
         entry.focus_set()
 
@@ -714,26 +768,23 @@ class _AlertView:
                 wrapped_labels.append(warning)
             header = ttk.Frame(frame)
             header.pack(fill="x")
-            if field(item.alert, "source_name"):
-                ttk.Label(header, text="PBX: " + text(field(item.alert, "source_name")), wraplength=690).pack(fill="x", pady=(0, 8))
+            context = " · ".join(part for part in (text(field(item.alert, "source_name")),
+                                                  text(field(item.alert, "sender"))) if part)
+            if context:
+                origin_label = ttk.Label(header, text="PBX: " + " ".join(context.split()))
+                origin_label.pack(fill="x", pady=(0, 4))
+            urgency = "URGENT" if item.policy.priority <= 1 else "Regular"
             self.urgency_label = ttk.Label(header,
-                text="URGENT" if item.policy.priority <= 1 else "Regular",
+                text=" · ".join(filter(None, (urgency, incident_summary(item.alert)))),
                 font=("Segoe UI", 12, "bold"), wraplength=690)
             if item.policy.priority <= 1:
                 self.urgency_label.configure(foreground=ERROR)
             self.urgency_label.pack(fill="x", pady=(0, 8))
-            marker_label = ttk.Label(header, text=test_marker(item.alert), font=("Segoe UI", 12, "bold"), wraplength=690)
+            marker_label = ttk.Label(header, text="TEST / EXERCISE", font=("Segoe UI", 12, "bold"))
             # Server-rendered weather and announcement designs include the message.
             # Keep explicit drill identification visible; other metadata is in Details.
             if explicit_test_mode(item.alert) is True:
                 marker_label.pack(fill="x", pady=(0, 8))
-            title = ttk.Label(header, text=text(field(item.alert, "title")) or "Notification",
-                              font=("Segoe UI", 19, "bold"), wraplength=690)
-            metadata_label = ttk.Label(header, text=text(field(item.alert, "area")), wraplength=690)
-            if not self.visual_notification:
-                title.pack(fill="x", pady=(0, 8))
-                if field(item.alert, "area"):
-                    metadata_label.pack(fill="x", pady=(0, 8))
             content = ttk.Frame(frame)
             content.pack(fill="both", expand=True)
             # Keep the viewport's allocation stable while asynchronous content
@@ -748,7 +799,15 @@ class _AlertView:
             body = "\n\n".join(dict.fromkeys(part for part in (
                 text(field(item.alert, "body")), text(field(item.alert, "description")),
                 text(field(item.alert, "instructions"))) if part))
-            self.instructions.insert("1.0", body or "No written instructions were supplied with this notification.")
+            # Long titles and county lists belong in the scrollable viewport.
+            # They must not use up the space reserved for written instructions.
+            self.instructions.configure(padx=10, pady=8)
+            self.instructions.tag_configure("heading", font=("Segoe UI", 17, "bold"), spacing3=6)
+            self.instructions.tag_configure("area", font=("Segoe UI", 11), spacing3=8)
+            self.instructions.insert("end", (text(field(item.alert, "title")) or "Notification") + "\n", "heading")
+            if field(item.alert, "area"):
+                self.instructions.insert("end", text(field(item.alert, "area")) + "\n", "area")
+            self.instructions.insert("end", body or "No written instructions were supplied with this notification.")
             self.instructions.configure(state="disabled")
             background = text(field(item.alert, "background_color"))
             if (len(background) != 7 or not background.startswith("#")
@@ -766,7 +825,7 @@ class _AlertView:
             self.window.protocol("WM_DELETE_WINDOW", self.close_requested)
             self.window.bind("<Escape>", lambda _event: self.close_requested())
             self.window.bind("<Control-d>", lambda _event: self.show_details())
-            wrapped_labels.extend((title, self.urgency_label, marker_label, metadata_label))
+            wrapped_labels.append(self.urgency_label)
 
             def resize(event: Any) -> None:
                 if event.widget is self.window:
@@ -882,6 +941,7 @@ class _AlertView:
         from tkinter.scrolledtext import ScrolledText
         window = tk.Toplevel(self.window)
         window.title("Notification details")
+        window.transient(self.window)
         configure_theme(window)
         fit_window(window, (650, 450))
         details = ScrolledText(window, wrap="word", font="TkTextFont")
@@ -889,11 +949,12 @@ class _AlertView:
         details.pack(fill="both", expand=True, padx=12, pady=12)
         lines = [test_marker(self.item.alert), "", "Received by desktop app.",
                  "Automatic receipt does not confirm human reading or safety."]
-        for name in ("title", "event", "severity", "priority", "area", "timestamp", "effective", "expires",
+        for name in ("title", "sender", "event", "severity", "incident_kind", "incident_sequence", "incident_locale",
+                     "priority", "area", "timestamp", "effective", "expires",
                      "display_timeout_seconds", "display_expires_at", "incident_id", "revision",
                      "source_name", "source_endpoint", "message_type", "body", "description", "instructions"):
             value = field(self.item.alert, name)
-            if value:
+            if value and not (name == "description" and value == field(self.item.alert, "body")):
                 lines.extend(("", f"{name.replace('_', ' ').capitalize()}: {value}"))
         details.insert("1.0", "\n".join(lines))
         details.configure(state="disabled")

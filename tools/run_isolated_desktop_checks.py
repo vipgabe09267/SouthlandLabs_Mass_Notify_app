@@ -14,7 +14,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-CHECKS = ("smoke_window_layout.py", "smoke_notification_delivery.py",
+CHECKS = ("smoke_window_layout.py", "smoke_incident_workflow.py", "smoke_notification_delivery.py",
           "smoke_announcement_layout.py", "smoke_setup_runtime.py")
 
 
@@ -94,6 +94,7 @@ def run_check(kernel, desktop_name, wrapper, name, output, timeout=180, *, appli
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--application", type=Path, help="Also check the packaged app on the private desktop")
+    parser.add_argument("--full-payload", action="store_true", help="Exercise a complete packaged upgrade in a temporary directory")
     arguments = parser.parse_args()
     application = arguments.application.resolve(strict=True) if arguments.application else None
     if application is not None and (not application.is_file() or application.name != "SLL_Mass_Notify.exe"):
@@ -136,6 +137,7 @@ def main():
         "os.environ['TCL_LIBRARY'] = str(root / 'build/tk-data/tcl_library')\n"
         "os.environ['TK_LIBRARY'] = str(root / 'build/tk-data/tk_library')\n"
         "sys.argv = [str(tool)]\n"
+        f"if {arguments.full_payload!r} and tool.name == 'smoke_setup_runtime.py': sys.argv.append('--full-payload')\n"
         "with output.open('w', encoding='utf-8', buffering=1) as log:\n"
         "    with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):\n"
         "        try:\n"
