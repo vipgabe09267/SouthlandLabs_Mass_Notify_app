@@ -6,6 +6,7 @@ content. It cannot establish that the user's output device is audible.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 import struct
@@ -40,6 +41,10 @@ class WavInfo:
 
 
 def inspect_wav_bytes(data: bytes, *, max_seconds: float = MAX_AUDIO_SECONDS) -> WavInfo:
+    return _parse_wav(data, max_seconds)[0]
+
+
+def _parse_wav(data: bytes, max_seconds: float) -> tuple[WavInfo, int]:
     if len(data) > MAX_AUDIO_BYTES:
         raise AudioValidationError("Audio exceeds the 32 MiB limit.")
     if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
@@ -67,6 +72,7 @@ def inspect_wav_bytes(data: bytes, *, max_seconds: float = MAX_AUDIO_SECONDS) ->
             if audio_bytes is not None:
                 raise AudioValidationError("WAV contains multiple audio streams.")
             audio_bytes = size
+            audio_start = start
         elif kind == b"fact":
             if size < 4 or sample_count is not None:
                 raise AudioValidationError("WAV has an invalid sample-count chunk.")
@@ -96,7 +102,7 @@ def inspect_wav_bytes(data: bytes, *, max_seconds: float = MAX_AUDIO_SECONDS) ->
     seconds = frames / sample_rate
     if not 0 < seconds <= max_seconds:
         raise AudioValidationError(f"Notification sounds must be shorter than {max_seconds:g} seconds.")
-    return WavInfo(seconds, channels, sample_rate, bits, tag, audio_bytes)
+    return WavInfo(seconds, channels, sample_rate, bits, tag, audio_bytes), audio_start
 
 
 def _read_audio(path: str | os.PathLike[str]) -> bytes:
@@ -109,6 +115,37 @@ def _read_audio(path: str | os.PathLike[str]) -> bytes:
 
 def inspect_wav(path: str | os.PathLike[str], *, max_seconds: float = MAX_AUDIO_SECONDS) -> WavInfo:
     return inspect_wav_bytes(_read_audio(path), max_seconds=max_seconds)
+
+
+def _decode_mulaw(code: int) -> int:
+    value = code ^ 0xff
+    magnitude = (((value & 15) * 8 + 132) << ((value >> 4) & 7)) - 132
+    return -magnitude if value & 128 else magnitude
+
+
+@lru_cache(maxsize=1)
+def paging_chime_pcm(path: Path) -> bytes:
+    """Convert only the bundled Announcement.wav to the PBX's 16 kHz mono PCM."""
+    with path.open("rb") as source:
+        data = source.read(512 * 1024 + 1)
+    info, start = _parse_wav(data, 4.0)
+    if (info.format_tag, info.channels, info.sample_rate) != (7, 2, 44100):
+        raise AudioValidationError("Unexpected announcement chime format.")
+    table = tuple(_decode_mulaw(i) for i in range(256))
+    # Average both channels over each output sample's exact time interval.
+    # At 44.1 -> 16 kHz each input frame spans 160 units and each output 441.
+    output = bytearray()
+    used = total = 0
+    for pos in range(start, start + info.data_bytes, 2):
+        sample = table[data[pos]] + table[data[pos + 1]]
+        take = min(160, 441 - used)
+        total += sample * take
+        used += take
+        if used == 441:
+            output.extend(struct.pack("<h", round(total / 882)))
+            used = 160 - take
+            total = sample * used
+    return bytes(output)
 
 
 def copy_validated_audio(source: str | os.PathLike[str], destination: str | os.PathLike[str]) -> WavInfo:

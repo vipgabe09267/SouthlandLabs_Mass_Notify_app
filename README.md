@@ -6,13 +6,13 @@
 
 **Live announcements and weather alerts for Windows desktops.**
 
-[Download 1.0.16](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.16/SLL_Mass_Notify_Installer.exe) | [Release notes](CHANGELOG.md) | [Project website](https://southlandlabs.dev/projects/mass-notify/app) | [Build checks](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/actions/workflows/ci.yml)
+[Download stable 1.0.16](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.16/SLL_Mass_Notify_Installer.exe) | [Download 1.0.17-beta](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/download/v1.0.17-beta/SLL_Mass_Notify_Installer.exe) | [Release notes](CHANGELOG.md) | [Project website](https://southlandlabs.dev/projects/mass-notify/app) | [Build checks](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/actions/workflows/ci.yml)
 
 </div>
 
 The Windows receiver for [Southland Labs Mass Notify Server](https://southlandlabs.dev/projects/mass-notify/server). It displays new notifications from your configured PBX and can read announcements and weather alerts aloud using local Piper speech.
 
-**1.0.16** shows incident updates, lets you add a note to your response and makes unconfirmed responses easier to find in History. Critical and warning incidents now display as urgent even when the announcement priority is advisory.
+[**1.0.17-beta**](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/tag/v1.0.17-beta) adds optional receive-only live paging and lets senders choose which announcement sounds to request. These features require a compatible PBX running Mass Notify Server 0.2.5-beta or later. Older servers retain their existing announcement behavior.
 
 ## Install or upgrade
 
@@ -45,7 +45,32 @@ Announcements expire within ten minutes of publication, or earlier if the sender
 
 **Respond to incident** checks your assignment, shows your published updates newest first, and accepts an optional note of up to 500 characters. A response is confirmed only after the PBX returns the matching response and note. Use **History > Unconfirmed only** to find a saved request. **Retry** sends the same request ID, response and note. Windows DPAPI protects the pending note locally. Confirmation clears it from the retry record. Human responses are never retried automatically.
 
+## Live paging
+
+In **Settings > PBX connections**, choose a profile, select **Listen to live pages** and save. This setting starts off for every profile, including upgrades. Use the PBX web address and desktop credentials. Your PBX administrator must also assign the desktop to a paging group.
+
+Leave **Add announcement chime** off to hear exactly what the PBX streams, including any opening tone it sends. For a PBX that sends voice alone, turn this on and select **Save changes**. The next new page plays the bundled four-note announcement sound through the same output as the caller. This option follows **Play notification chimes** and **Mute all audio** under **Sound and speech**.
+
+The chime uses up to 3.24 seconds of silence at the start of a page. If the caller starts talking sooner, the desktop buffers those words and plays them after the chime. It skips the extra chime when joining late, resuming a page or running short of playback time. For the closest timing with phones, include the tone in the PBX stream and leave the extra chime off. Network buffering still affects timing.
+
+The live page window shows the group, originating PBX and message. Select **Stop this page** or press **Esc** in that window to stop the caller through the end of the page. Clearing the listener checkbox takes effect immediately. **Health** shows connection, listener and playback status.
+
+Live paging plays the caller's voice directly through Windows. The receiver has no microphone, SIP registration or outbound calling feature. Page audio stays in memory. Pages have no History entries, delivery receipts or participant responses.
+
+One caller plays at a time across all profiles. The current caller keeps the output. Among waiting active pages the earliest start time wins, followed by PBX slot and page ID. Ordinary alerts still appear and send delivery receipts. Their queued audio can play after the page ends if the alert is still current.
+
 ## Speech and voices
+
+**Mute all audio, including live pages** takes effect immediately. The **Play notification chimes** and **Read announcements and alerts aloud (Piper)** settings are independent. Each sender can request silence, a chime, speech or both. Local restrictions always apply.
+
+| Sender choice | Desktop behavior when local audio is enabled |
+| --- | --- |
+| `none` | Show the alert silently. |
+| `tones` | Play your selected local chime once. |
+| `tts` | Read the supplied speech text once. |
+| `tones_tts` | Play the chime, then speak the supplied text. |
+
+Explicit test and drill warnings remain audible when speech is requested. A malformed audio request leaves the alert and delivery receipt intact and suppresses audio. Older messages without an audio directive keep their existing chime and speech behavior.
 
 In **Settings > Sound and speech**, use **Read announcements and alerts aloud (Piper)** to enable speech and select a voice. **English (US) / Lessac / low** is included and enabled by default.
 
@@ -59,7 +84,7 @@ Speech is prepared while the chime plays. A warm Piper worker keeps the selected
 
 Installed voices work offline. Notification text is never sent to a speech service. Voice downloads use pinned HTTPS sources and exact-size/SHA-256 checks, without PBX credentials or announcement text. If an optional voice is missing, notifications use the included Lessac low voice; **Test voice** requires the selected voice to be installed.
 
-Speech reads available plain text, up to 2,000 characters and two minutes of audio. Image-only notifications read their heading and direct the listener to the screen. If speech fails, the visual notification remains available. Reading aloud never submits a read confirmation or safety response.
+Speech supports up to 2,000 characters and two minutes of audio. With a server audio directive, only the speech text and any required test warning are spoken. Legacy image-only notifications read their heading and direct the listener to the screen. If speech fails, the visual notification remains available. Reading aloud never submits a read confirmation or safety response.
 
 Voice attribution and use restrictions are listed in [third-party notices](THIRD_PARTY_NOTICES.md). The models are not cleared for unrestricted commercial use.
 
@@ -77,10 +102,12 @@ Update downloads are optional and disabled by default. Downloaded installers are
 Existing Basic authentication, endpoint paths, payload schema **1**, and SSE protocol **2** remain unchanged. Authenticated polling, streaming, and receipt requests include these legacy protocol header names:
 
 ```http
-X-SLS-Client-Version: 1.0.16
+X-SLS-Client-Version: 1.0.17-beta
 X-SLS-Payload-Schema: 1
 X-SLS-SSE-Protocol: 2
 ```
+
+An opted-in listener with active monitoring and available audio adds `X-SLS-Live-Paging: 1` to authenticated requests for its profile. The optional `live_paging` polling field and the SSE event of the same name are independent of notification cursors. Audio is fetched only from the PBX's fixed `/api/sipnotify/desktop/page` route. After disconnection, the first snapshot skips ended pages.
 
 The app starts with an authenticated polling baseline and follows `transport_capabilities.preferred`, `sse_available`, and `poll_interval_seconds`. It retains capabilities when an unchanged response omits them, follows opaque cursors through every `has_more` page, and respects stream retry delays. Genuine disconnections establish a fresh live baseline; planned SSE renewal retains its cursor.
 
@@ -117,7 +144,7 @@ python tools/prepare_workspace_python.py
 
 The headless build runs automated tests and package checks without visible windows. The second command runs native Settings, setup, delivery, and notification checks on a private Windows desktop without taking focus. Logs are written under `build/isolated-ui/`. Omit `-Headless` for the standard build's desktop checks; it cannot be combined with `-Release`.
 
-**1.0.16 validation** covers 493 automated tests, the server's desktop contract and private Windows UI checks at 100–200% scaling. See [validation details](VALIDATION.md) for scope, build commands and manual checks.
+See [the Windows validation record](VALIDATION.md) for test coverage, server compatibility, package checks and remaining manual work.
 
 Package verification checks the executable version and Southland Labs metadata, source bytecode, complete file inventories, bundled runtime libraries, and installer payload. Windows version resources come from `src/sll_version.py`. Run dependency checks with `python tools/audit_build_dependencies.py` and unit tests with `.\.venv-build\Scripts\python.exe -m unittest discover -v`.
 
@@ -140,7 +167,7 @@ For managed installs, run setup elevated with `--silent --accept-terms`. Optiona
 
 If an upgrade is interrupted, rerun setup. Recovery validates the protected journal, owned files, shortcut snapshots, and uninstall registration before restoring prior state. Modified or unowned files are retained for administrator review.
 
-The Windows installer for 1.0.16 is **unsigned**. Windows may show an unknown publisher warning. Before managed deployment, sign the package and test installation, upgrade, rollback and removal on a clean machine. Signed builds require `-Release`, `-SignTool`, `-CertificateThumbprint`, `-TrustedSignerSha256`, and `-TimestampUrl`. The build requires the reviewed Python 3.14.10 runtime with OpenSSL 3.5.9 and checks the exact dependency lock. Signed packages include a catalog for `Get-AuthenticodeSignature` and `Test-FileCatalog` verification.
+The Windows installer for 1.0.17-beta is **unsigned**. Windows may show an unknown publisher warning. Before managed deployment, sign the package and test installation, upgrade, rollback and removal on a clean machine. Signed builds require `-Release`, `-SignTool`, `-CertificateThumbprint`, `-TrustedSignerSha256`, and `-TimestampUrl`. The build requires the reviewed Python 3.14.10 runtime with OpenSSL 3.5.9 and checks the exact dependency lock. Signed packages include a catalog for `Get-AuthenticodeSignature` and `Test-FileCatalog` verification.
 
 </details>
 

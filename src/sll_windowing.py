@@ -43,9 +43,9 @@ def window_rectangle(area, preferred, decoration=(16, 48), margin=12, *, positio
     available_w, available_h = max(1, right-left-2*margin), max(1, bottom-top-2*margin)
     width = max(1, min(preferred[0], available_w-decoration[0]))
     height = max(1, min(preferred[1], available_h-decoration[1]))
-    if position == "bottom_right":
+    if position in ("bottom_right", "top_right"):
         x = max(left, right-margin-width-decoration[0])
-        y = max(top, bottom-margin-height-decoration[1])
+        y = max(top, bottom-margin-height-decoration[1]) if position == "bottom_right" else top + margin
     elif position == "center":
         x = left + max(0, (right-left-width-decoration[0]) // 2)
         y = top + max(0, (bottom-top-height-decoration[1]) // 2)
@@ -58,7 +58,7 @@ def fit_window(window, preferred=None, *, minimum=(480, 320), area=None, positio
     """Fit the whole native frame, including its title bar, inside the work area."""
     apply_window_icon(window)
     window.update_idletasks()
-    area = area or monitor_work_area(window, primary=position == "bottom_right")
+    area = area or monitor_work_area(window, primary=position in ("bottom_right", "top_right"))
     preferred = preferred or (window.winfo_reqwidth(), window.winfo_reqheight())
     decoration = (16, 48)
     handle = None

@@ -11,6 +11,28 @@ from urllib.parse import urlparse
 
 ID_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 ANNOUNCEMENT_MAX_AGE_SECONDS = 600
+MAX_SPEECH_TEXT = 2000
+AUDIO_MODES = {"none": (False, False), "tones": (True, False),
+               "tts": (False, True), "tones_tts": (True, True)}
+
+
+def desktop_audio(value: object) -> dict:
+    """A present but invalid directive is always silent, never a legacy fallback."""
+    silent = dict(schema=1, mode="none", tone=False, tts=False, speech_text="")
+    if not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1:
+        return silent
+    mode = value.get("mode")
+    if not isinstance(mode, str) or mode not in AUDIO_MODES:
+        return silent
+    tone, tts = AUDIO_MODES[mode]
+    if value.get("tone") is not tone or value.get("tts") is not tts:
+        return silent
+    speech = value.get("speech_text", "")
+    if (not isinstance(speech, str) or len(speech) > MAX_SPEECH_TEXT
+            or (not tts and speech) or (tts and not speech.strip())
+            or any(not c.isprintable() and c not in "\t\n\r" for c in speech)):
+        return silent
+    return dict(schema=1, mode=mode, tone=tone, tts=tts, speech_text=speech)
 
 
 def validate_id(value: object, *, optional: bool = True) -> str:
@@ -61,6 +83,9 @@ def timestamp(value: object) -> float | None:
 def validate_payload(payload: object) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("Notification must be an object")
+    if "desktop_audio" in payload:
+        # Strip malformed/oversized optional audio before walking visual fields.
+        payload["desktop_audio"] = desktop_audio(payload["desktop_audio"])
     # Published weather producer forwards nullable NWS properties unchanged.
     # Normalize only these documented optional text fields, never routing flags.
     for name in ("severity", "message_type", "area", "effective", "expires", "description"):

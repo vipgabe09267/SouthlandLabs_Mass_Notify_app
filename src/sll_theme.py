@@ -96,6 +96,9 @@ def configure_theme(window):
 
     style.configure("TButton", background=RAISED, foreground=INK,
         padding=(12, 7), font=("Segoe UI", 9), bordercolor=BORDER)
+    style.configure("Tools.TMenubutton", background=RAISED, foreground=INK,
+        padding=(12, 7), font=("Segoe UI", 9), bordercolor=BORDER, arrowcolor=INK)
+    style.map("Tools.TMenubutton", background=[("active", BORDER)], bordercolor=[("focus", ACCENT)])
     style.map("TButton", background=[("pressed", SURFACE), ("active", BORDER)],
         foreground=[("disabled", MUTED)], bordercolor=[("focus", ACCENT)])
     style.configure("Accent.TButton", background=ACCENT, foreground=ACCENT_INK,

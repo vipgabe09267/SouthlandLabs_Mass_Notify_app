@@ -6,12 +6,14 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import http.client
+import io
 import json
 import os
 import queue
 import re
 import secrets
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -23,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from tkinter import BooleanVar, StringVar, Text, Tk, Toplevel, filedialog, messagebox
+from tkinter import BooleanVar, Menu, StringVar, Text, Tk, Toplevel, filedialog, messagebox
 from tkinter import ttk
 
 from defusedxml import ElementTree as ET
@@ -32,7 +34,7 @@ from defusedxml.common import DefusedXmlException
 from sll_store import Inbox
 from sll_protocol import (validate_payload, validate_id, profile_namespace, timestamp,
                           ordered_reconciliation, is_test, LiveSnapshotBaseline,
-                          notification_expiry, wants_beep)
+                          notification_expiry, wants_beep, desktop_audio)
 from sll_diagnostics import write_log, export_diagnostics
 from sll_presentation import AlertPresenter
 from sll_windowing import fit_window, ScrollableBody, apply_window_icon
@@ -42,7 +44,9 @@ from sll_theme import (configure_theme, PAGE, SURFACE, RAISED, FIELD,
                        INK, ACCENT, BORDER, SELECTION, WARNING)
 import sll_ipc
 import sll_updates
-from sll_audio import inspect_wav, copy_validated_audio
+import sll_paging as paging
+from sll_playback import StreamingPlayback
+from sll_audio import inspect_wav, copy_validated_audio, paging_chime_pcm
 from sll_speech import NotificationAudio, DEFAULT_VOICE, VOICES, safe_voice
 from sll_voices import VoiceDownloads, voice_available
 from sll_tray import TrayIcon
@@ -390,6 +394,8 @@ def blank_endpoint(index: int) -> dict:
         "recent_event_ids": [],
         "live_polling_until": 0,
         "authenticated_images_enabled": False,
+        "live_paging_enabled": False,
+        "live_paging_chime": False,
         "desktop_client_id": "",
     }
 
@@ -410,6 +416,8 @@ def normalize_endpoint(value: object, index: int) -> dict:
                 "auth_mode": AUTH_BASIC,
                 "delivery_mode": DELIVERY_LIVE,
                 "reconnect_automatically": bool(value.get("reconnect_automatically", True)),
+                "live_paging_enabled": value.get("live_paging_enabled") is True,
+                "live_paging_chime": value.get("live_paging_chime") is True,
                 "authenticated_images_enabled": value.get("authenticated_images_enabled") is True,
                 "desktop_client_id": safe_string(value.get("desktop_client_id", "")),
                 "username": safe_string(value.get("username", value.get("user", ""))),
@@ -655,6 +663,8 @@ def default_config() -> dict:
         "trusted_signers": [],
         "retention_days": 30,
         "audio_sound": DEFAULT_AUDIO_NAME,
+        "audio_muted": False,
+        "chime_enabled": True,
         "announcement_tts_enabled": True,
         "announcement_tts_voice": DEFAULT_VOICE,
         "endpoint": "",
@@ -691,7 +701,7 @@ def load_config() -> dict:
     version = loaded.get("schema_version", 1)
     if type(version) is not int or version not in {1, 2}:
         raise ValueError("Settings use an unsupported schema version; refusing to overwrite them.")
-    for key in ("enabled", "startup_enabled", "auto_update_enabled", "announcement_tts_enabled"):
+    for key in ("enabled", "startup_enabled", "auto_update_enabled", "announcement_tts_enabled", "audio_muted", "chime_enabled"):
         if key in loaded and type(loaded[key]) is not bool:
             raise ValueError(f"Saved {key} must be true or false.")
     if "endpoints" in loaded:
@@ -700,7 +710,8 @@ def load_config() -> dict:
         for profile in loaded["endpoints"]:
             if not isinstance(profile, dict):
                 raise ValueError("Each PBX profile must be an object.")
-            for key in ("enabled", "reconnect_automatically", "authenticated_images_enabled"):
+            for key in ("enabled", "reconnect_automatically", "authenticated_images_enabled",
+                        "live_paging_enabled", "live_paging_chime"):
                 if key in profile and type(profile[key]) is not bool:
                     raise ValueError(f"Profile {key} must be true or false.")
     days = loaded.get("retention_days", 30)
@@ -941,6 +952,7 @@ class AlertData:
     instructions: str = ""
     message_type: str = ""
     beep: bool = True
+    desktop_audio: dict | None = None
     image_authentication: str = ""
 
 
@@ -1062,6 +1074,7 @@ def extract_alert(data: object, raw_text: str) -> AlertData:
     )
     fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8", errors="ignore")).hexdigest()
 
+    directive = desktop_audio(source["desktop_audio"]) if isinstance(source, dict) and "desktop_audio" in source else None
     return AlertData(
         raw=data,
         raw_text=raw_text,
@@ -1105,7 +1118,8 @@ def extract_alert(data: object, raw_text: str) -> AlertData:
         sender=bounded_text(source.get("sender", ""), 80) if isinstance(source, dict) else "",
         instructions=bounded_text(source.get("instructions", ""), 131072) if isinstance(source, dict) else "",
         message_type=bounded_text(source.get("message_type", ""), 80) if isinstance(source, dict) else "",
-        beep=wants_beep(source.get("beep", True)) if isinstance(source, dict) else True,
+        desktop_audio=directive,
+        beep=directive["tone"] if directive else wants_beep(source.get("beep", True)) if isinstance(source, dict) else True,
         image_authentication=safe_string(source.get("image_authentication", "")) if isinstance(source, dict) else "",
     )
 
@@ -1203,6 +1217,8 @@ class SameOriginRedirectHandler(HttpSchemeRedirectHandler):
                 headers,
                 fp,
             )
+        if req.has_header("Authorization") and urlparse(req.full_url).path == paging.PAGE_PATH:
+            raise urllib.error.HTTPError(req.full_url, code, "Live audio redirects are blocked", headers, fp)
         if req.has_header("Authorization") and urlparse(req.full_url).path == "/api/sipnotify/desktop/media":
             raise urllib.error.HTTPError(req.full_url, code,
                 "Authenticated desktop media redirects are blocked", headers, fp)
@@ -1284,7 +1300,58 @@ class SocketDeadline:
             raise TimeoutError(self.message) from exc
 
 
+class InterruptibleTLSReader(io.RawIOBase):
+    """Bound an idle Windows SSL read without losing partial HTTP/SSE frames.
+
+    Winsock shutdown alone can leave SSL_read waiting for the full heartbeat
+    timeout. Retry short reads below BufferedReader, where no parsed bytes or
+    HTTP chunk boundaries can be lost. Keep the original socket file alive.
+    """
+    def __init__(self, sock, source):
+        super().__init__()
+        self._sock = sock
+        self.source = source
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        sock = self._sock
+        timeout = sock.gettimeout()
+        if not timeout or timeout <= .15:
+            return sock.read(len(buffer), buffer)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("HTTPS read timed out.")
+                sock.settimeout(min(.15, remaining))
+                try:
+                    # SSLSocket.read always requires a live TLS session.
+                    return sock.read(len(buffer), buffer)
+                except TimeoutError:
+                    continue
+        finally:
+            sock.settimeout(timeout)
+
+    def close(self):
+        try:
+            self.source.close()
+        finally:
+            super().close()
+
+
+class InterruptibleHTTPSResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        if isinstance(sock, ssl.SSLSocket):
+            self.fp = io.BufferedReader(InterruptibleTLSReader(sock, self.fp))
+
+
 class DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    response_class = InterruptibleHTTPSResponse
+
     def getresponse(self):
         seconds = self.timeout if isinstance(self.timeout, (float, int)) else SSE_CONNECT_TIMEOUT_SECONDS
         response = None
@@ -1363,7 +1430,64 @@ def endpoint_auth_headers(endpoint_cfg: dict) -> dict[str, str]:
     if ":" in username or any(ord(char) < 32 or ord(char) == 127 for char in username):
         raise ApiError("Desktop username contains an unsupported character.")
     raw = f"{username}:{password}".encode("utf-8")
-    return {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
+    headers = {"Authorization": "Basic " + base64.b64encode(raw).decode("ascii")}
+    # Only an in-memory transport can grant capability. Never trust a saved flag alone.
+    listener = endpoint_cfg.get("_live_listener")
+    if listener and listener.paging_is_current() and listener.paging_namespace == profile_namespace(endpoint_cfg):
+        headers["X-SLS-Live-Paging"] = "1"
+    return headers
+
+
+def fetch_page_chunk(endpoint_cfg, session, offset):
+    key = session.page.page_id
+    paging.validate_request(key, offset)
+    url = normalize_pbx_address(endpoint_cfg["endpoint"]) + paging.PAGE_PATH
+    headers = {**endpoint_auth_headers(endpoint_cfg), **desktop_client_headers(),
+               "Accept": "application/json", "Cache-Control": "no-store",
+               "User-Agent": f"{APP_SHORT_NAME}/{APP_VERSION}"}
+    if "X-SLS-Live-Paging" not in headers or not session.current():
+        raise paging.PageUnavailable()
+    request = urllib.request.Request(url + "?" + urlencode({"page_id": key, "offset": offset}),
+                                     headers=headers)
+
+    class PageConnection(DeadlineHTTPSConnection):
+        def connect(self):
+            super().connect()
+            sock = self.sock
+            session.attach(lambda: shutdown_socket(sock))
+            if not session.current():
+                self.close()
+                raise paging.PageUnavailable()
+
+    class PageHandler(DeadlineHTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(PageConnection, req, context=self._context)
+
+    opener = urllib.request.build_opener(SameOriginRedirectHandler(), PageHandler())
+    try:
+        with opener.open(request, timeout=5) as response:
+            if response.status != 200 or response.geturl() != request.full_url:
+                raise paging.PageUnavailable()
+            sock = response_socket(response)
+            with SocketDeadline(sock, 5):
+                raw = response.read(paging.MAX_RESPONSE + 1)
+            if len(raw) > paging.MAX_RESPONSE:
+                raise paging.PageUnavailable()
+            return json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            if exc.code in (401, 403):
+                raise paging.PageDenied() from None
+            if exc.code in (429, 503):
+                raise paging.PageBackoff(retry_after_seconds(exc.headers.get("Retry-After"),
+                                          default=60 if exc.code == 429 else 15)) from None
+            if exc.code < 500:
+                raise paging.PageUnavailable() from None
+            raise ApiError("Live page temporarily unavailable.") from None
+        finally:
+            exc.close()
+    finally:
+        session.attach(None)
 
 
 def send_receipt_ack(endpoint_cfg: dict, event_id: str) -> None:
@@ -1482,7 +1606,9 @@ def iter_sse_events(response, *, on_activity=None, stop_event: threading.Event |
             event_bytes = 0
             explicit_id = False
             return None
-        event = SseEvent(event_name or "message", "\n".join(data_lines), event_id, retry_ms, explicit_id)
+        event = SseEvent(event_name or "message", "\n".join(data_lines),
+                         "" if event_name == "live_paging" else event_id, retry_ms,
+                         explicit_id and event_name != "live_paging")
         event_name = ""
         data_lines = []
         retry_ms = None
@@ -1807,6 +1933,66 @@ class FaultToast:
             self.window.destroy()
 
 
+class LivePageWindow:
+    """Transient, keyboard accessible and separate from the durable alert presenter."""
+    def __init__(self, app, session):
+        self.app = app
+        self.session = session
+        window = self.window = Toplevel(app.root)
+        window.withdraw()
+        window.title("Live page")
+        window.configure(background=SURFACE)
+        window.attributes("-topmost", True)
+        frame = ttk.Frame(window, padding=(16, 12), style="Panel.TFrame")
+        frame.pack(fill="both", expand=True)
+        self.state = ttk.Label(frame, style="BadgeOn.TLabel")
+        self.state.pack(anchor="w")
+        self.stop_button = ttk.Button(frame, text="Stop this page", style="Accent.TButton",
+                                      command=self.stop)
+        self.stop_button.pack(side="bottom", anchor="e", pady=(12, 0))
+        body = ttk.Frame(frame, style="Panel.TFrame")
+        body.pack(fill="both", expand=True, pady=(8, 0))
+        self.text = Text(body, wrap="word", height=5, width=42, takefocus=True, padx=8, pady=6,
+                         font=("Segoe UI", 10), relief="flat", borderwidth=0)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.text.tag_configure("group", font=("Segoe UI Semibold", 12), spacing3=4)
+        self.text.tag_configure("pbx", foreground=ACCENT, spacing3=4)
+        self.text.insert("end", session.page.title + "\n", "group")
+        self.text.insert("end", endpoint_display_name(session.owner.index, session.owner.endpoint_cfg) + "\n", "pbx")
+        self.text.insert("end", session.page.message)
+        self.text.configure(state="disabled")
+        self.text.bind("<Tab>", lambda event: (self.stop_button.focus_set(), "break")[1])
+        self.stop_button.bind("<Return>", self.stop)
+        window.bind("<Escape>", self.stop)
+        window.protocol("WM_DELETE_WINDOW", self.stop)
+        self.refresh()
+        fit_window(window, minimum=(280, 180), position="top_right")
+        window.deiconify()
+        self.stop_button.focus_set()
+
+    def refresh(self):
+        status = self.session.error or ("Opening chime" if self.session.chime else
+                                        "Playing" if self.session.playing else "Connecting")
+        layout = (status, max(240, self.window.winfo_width() - 38))
+        if getattr(self, "_layout", None) != layout:
+            self.state.configure(text="LIVE PAGE   •   " + status, wraplength=layout[1])
+            self._layout = layout
+
+    def stop(self, _event=None):
+        self.app.paging.stop(self.session)
+        self.close()
+        return "break"
+
+    def close(self):
+        if self.window.winfo_exists():
+            self.window.destroy()
+        if self.app.paging_window is self:
+            self.app.paging_window = None
+
+
 class SettingsWindow:
     def __init__(self, app: "MassNotifyApp") -> None:
         self.app = app
@@ -1827,6 +2013,8 @@ class SettingsWindow:
         self.startup_var = BooleanVar(value=bool(cfg.get("startup_enabled", True)))
         self.auto_update_var = BooleanVar(value=bool(cfg.get("auto_update_enabled", False)))
         self.audio_var = StringVar(value=safe_audio_name(safe_string(cfg.get("audio_sound")) or DEFAULT_AUDIO_NAME))
+        self.muted_var = BooleanVar(value=cfg.get("audio_muted", False))
+        self.chime_var = BooleanVar(value=cfg.get("chime_enabled", True))
         self.tts_var = BooleanVar(value=cfg.get("announcement_tts_enabled", True))
         self.tts_voice_var = StringVar(value=VOICES[safe_voice(cfg.get("announcement_tts_voice"))])
         self.tts_status_var = StringVar(value="")
@@ -1942,7 +2130,11 @@ class SettingsWindow:
 
         audio = ttk.Frame(make_scroll_area(sound_tab).content, padding=16, style="Card.TFrame")
         audio.pack(fill="x")
-        ttk.Label(audio, text="Notification sound", style="Section.TLabel").grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        ttk.Checkbutton(audio, text="Mute all audio, including live pages", variable=self.muted_var, command=self.change_mute,
+                        style="Card.TCheckbutton").grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Separator(audio).grid(row=1, column=0, columnspan=4, sticky="ew", pady=12)
+        ttk.Checkbutton(audio, text="Play notification chimes", variable=self.chime_var,
+                        style="Card.TCheckbutton").grid(row=2, column=0, columnspan=4, sticky="w", pady=(0, 6))
         self.audio_combo = ttk.Combobox(audio, textvariable=self.audio_var, values=list_audio_choices(), state="readonly", width=24)
         self.audio_combo.grid(row=3, column=0, columnspan=4, sticky="ew")
         audio_actions = ttk.Frame(audio, style="Panel.TFrame")
@@ -1956,7 +2148,7 @@ class SettingsWindow:
                                   state="readonly", width=24)
         voice_combo.grid(row=7, column=0, columnspan=4, sticky="ew")
         voice_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_voice_controls())
-        ttk.Label(audio, text="Incident messages use a matching installed voice when the PBX specifies a language. Other messages use your selected voice.",
+        ttk.Label(audio, text="Senders can request a chime, spoken text, both or neither. Piper reads text locally and uses a matching installed voice for incident languages. Enable live callers separately under PBX connections.",
                   style="Hint.TLabel", wraplength=400).grid(row=9, column=0, columnspan=4, sticky="w", pady=(6, 0))
         voice_actions = ttk.Frame(audio, style="Panel.TFrame")
         voice_actions.grid(row=8, column=0, columnspan=4, sticky="w", pady=(8, 0))
@@ -2028,17 +2220,37 @@ class SettingsWindow:
             ttk.Button(actions, text="Exit app", command=self.quit_app)]
         tools_row = ttk.Frame(footer, style="StatusBar.TFrame")
         tools_row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        tool_buttons = [ttk.Button(tools_row, text=label, command=command) for label, command in (
+        tools = (
             ("History", self.app.show_history), ("Health", self.app.show_health),
             ("Export diagnostics", self.app.export_support_bundle),
-            ("Local preview", self.app.preview_notification), ("Reconnect", self.app.reconnect_now))]
+            ("Local preview", self.app.preview_notification), ("Reconnect", self.app.reconnect_now))
+        tool_buttons = [ttk.Button(tools_row, text=label, command=command) for label, command in tools]
+        more = self.more_button = ttk.Menubutton(actions, text="More", takefocus=True, style="Tools.TMenubutton")
+        menu = Menu(more, tearoff=False)
+        for label, command in tools:
+            menu.add_command(label=label, command=command)
+        menu.add_separator()
+        menu.add_command(label="Close settings", command=self.close)
+        menu.add_command(label="Exit app", command=self.quit_app)
+        more.configure(menu=menu)
+
         def reflow(event):
-            self.status_label.configure(wraplength=max(160, event.width - 32))
-            for buttons in (action_buttons, tool_buttons):
-                cell = max(button.winfo_reqwidth() for button in buttons) + 8
-                columns = max(1, min(len(buttons), (event.width - 32) // cell))
-                for index, button in enumerate(buttons):
-                    button.grid(row=index // columns, column=index % columns, sticky="ew", padx=(0, 8), pady=2)
+            # At high DPI, wrapping the footer onto five rows can completely
+            # hide the connection tab, including its scrollbars.
+            width = max(160, event.width - 32)
+            self.status_label.configure(wraplength=width)
+            compact = any(sum(b.winfo_reqwidth() + 8 for b in row) > width
+                          for row in (action_buttons, tool_buttons))
+            if compact:
+                tools_row.grid_remove()
+                for button in action_buttons[2:]:
+                    button.grid_remove()
+                more.grid(row=0, column=2, padx=(0, 8))
+            else:
+                more.grid_remove()
+                tools_row.grid()
+                for button in action_buttons[2:]:
+                    button.grid()
         footer.bind("<Configure>", reflow)
         for buttons in (action_buttons, tool_buttons):
             for index, button in enumerate(buttons):
@@ -2059,6 +2271,8 @@ class SettingsWindow:
             "enabled": BooleanVar(value=bool(endpoint.get("enabled", index == 0))),
             "reconnect_automatically": BooleanVar(value=bool(endpoint.get("reconnect_automatically", True))),
             "authenticated_images_enabled": BooleanVar(value=endpoint.get("authenticated_images_enabled") is True),
+            "live_paging_enabled": BooleanVar(value=endpoint.get("live_paging_enabled") is True),
+            "live_paging_chime": BooleanVar(value=endpoint.get("live_paging_chime") is True),
             "show_password": BooleanVar(value=False),
             "password_origin": origin,
         }
@@ -2116,6 +2330,30 @@ class SettingsWindow:
         ttk.Checkbutton(parent, text="Labs: authenticated images",
                         variable=form["authenticated_images_enabled"], style="Inset.TCheckbutton").grid(
                             row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        form["paging_toggle"] = ttk.Checkbutton(parent, text="Listen to live pages",
+            variable=form["live_paging_enabled"], style="Inset.TCheckbutton",
+            command=lambda: self.change_listener(index))
+        form["paging_toggle"].grid(row=8, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        ttk.Label(parent, text="Receive audio from this PBX without using your microphone.",
+                  style="InsetHint.TLabel", wraplength=390).grid(
+                      row=9, column=0, columnspan=4, sticky="w", pady=(3, 0))
+        form["paging_chime_toggle"] = ttk.Checkbutton(parent, text="Add announcement chime",
+            variable=form["live_paging_chime"], style="Inset.TCheckbutton")
+        form["paging_chime_toggle"].grid(row=10, column=0, columnspan=4, sticky="w", padx=(20, 0), pady=(8, 0))
+        hint = ttk.Label(parent, style="InsetHint.TLabel", wraplength=370)
+        hint.grid(row=11, column=0, columnspan=4, sticky="w", padx=(20, 0), pady=(3, 0))
+
+        def update_chime_control(*_):
+            allowed = form["live_paging_enabled"].get() and self.chime_var.get()
+            form["paging_chime_toggle"].state(["!disabled" if allowed else "disabled"])
+            hint.configure(text=("Leave off if the PBX plays a tone. Adding a chime can delay speech by 3.2 seconds."
+                                 if self.chime_var.get() else
+                                 "Enable Play notification chimes under Sound and speech to use this option."))
+        form["live_paging_enabled"].trace_add("write", update_chime_control)
+        self.chime_var.trace_add("write", update_chime_control)
+        update_chime_control()
+        form["paging_state"] = ttk.Label(parent, style="InsetHint.TLabel", wraplength=390)
+        form["paging_state"].grid(row=12, column=0, columnspan=4, sticky="w", pady=(4, 0))
         form["warning_label"] = warning_label
         parent.columnconfigure(0, weight=1)
         parent.columnconfigure(1, weight=1)
@@ -2123,6 +2361,8 @@ class SettingsWindow:
         parent.columnconfigure(3, weight=0)
         form["endpoint"].trace_add("write", lambda *_args, idx=index: self.update_endpoint_warning(idx))
         form["password"].trace_add("write", lambda *_args, idx=index: self.update_endpoint_warning(idx))
+        form["username"].trace_add("write", lambda *_: form["live_paging_enabled"].set(False))
+        form["username"].trace_add("write", lambda *_: form["live_paging_chime"].set(False))
         self.update_endpoint_warning(index)
 
     def show_endpoint(self, index: int) -> None:
@@ -2151,10 +2391,29 @@ class SettingsWindow:
             self.audio_combo.configure(values=choices)
         self.audio_var.set(selected)
 
+    def change_mute(self):
+        try:
+            self.app.set_audio_muted(self.muted_var.get())
+        except OSError:
+            self.muted_var.set(self.app.get_config()["audio_muted"])
+            messagebox.showerror("Sound", "Could not save the mute setting.", parent=self.window)
+
+    def change_listener(self, index):
+        form = self.endpoint_forms[index]
+        if not form["live_paging_enabled"].get():
+            try:
+                self.app.disable_listener(index)
+            except OSError:
+                form["live_paging_enabled"].set(True)
+                messagebox.showerror("Live paging", "Could not save the listener setting.", parent=self.window)
+
     def test_selected_voice(self) -> None:
         voice = next((key for key, label in VOICES.items() if label == self.tts_voice_var.get()), DEFAULT_VOICE)
         if not voice_available(voice):
             self.tts_status_var.set("Download this voice before testing it.")
+            return
+        if getattr(self, "muted_var", None) and (self.muted_var.get() or self.app.get_config().get("audio_muted")):
+            self.tts_status_var.set("Turn off mute before testing audio.")
             return
         self.app.test_announcement_voice(voice)
 
@@ -2202,8 +2461,12 @@ class SettingsWindow:
             messagebox.showerror("Alert Audio", f"Audio file was not found:\n\n{name}")
             return
         try:
-            duration = play_alert_sound(name)
-            self.status_label.configure(text=f"Playing {name} ({duration:.1f} seconds). Confirm you can hear it on this device.")
+            if self.muted_var.get() or self.app.get_config().get("audio_muted"):
+                self.status_label.configure(text="Turn off mute before testing audio.")
+                return
+            self.app.notification_audio.submit("sound-test-" + secrets.token_hex(8),
+                {"preview_sound": name}, 3, time.time() + 30, speech_enabled=False)
+            self.status_label.configure(text=f"Sound preview queued for {name}.")
         except Exception as exc:
             messagebox.showerror("Alert Audio", f"Sound could not play: {exc}")
 
@@ -2233,6 +2496,10 @@ class SettingsWindow:
         previous = form["password_origin"]
         if form["password"].get() and previous and previous != origin:
             form["password"].set("")
+            if "live_paging_enabled" in form:
+                form["live_paging_enabled"].set(False)
+            if "live_paging_chime" in form:
+                form["live_paging_chime"].set(False)
             self.mask_password(index)
         form["password_origin"] = origin if form["password"].get() else ""
         hint = "Enter the PBX hostname or HTTPS address."
@@ -2292,6 +2559,8 @@ class SettingsWindow:
                     "auth_mode": AUTH_BASIC,
                     "delivery_mode": DELIVERY_LIVE,
                     "reconnect_automatically": bool(form["reconnect_automatically"].get()),
+                    "live_paging_enabled": bool(form["live_paging_enabled"].get()) if "live_paging_enabled" in form else False,
+                    "live_paging_chime": bool(form["live_paging_chime"].get()) if "live_paging_chime" in form else False,
                     "authenticated_images_enabled": (bool(form["authenticated_images_enabled"].get())
                                                        if "authenticated_images_enabled" in form else False),
                     "username": username,
@@ -2323,6 +2592,7 @@ class SettingsWindow:
                 startup_enabled=self.startup_var.get(),
                 auto_update_enabled=self.auto_update_var.get(),
                 audio_sound=safe_audio_name(self.audio_var.get() or DEFAULT_AUDIO_NAME),
+                audio_muted=self.muted_var.get(), chime_enabled=self.chime_var.get(),
                 announcement_tts_enabled=self.tts_var.get(),
                 announcement_tts_voice=next((k for k, v in VOICES.items() if v == self.tts_voice_var.get()), DEFAULT_VOICE),
             )
@@ -2378,6 +2648,7 @@ def endpoint_worker_signature(endpoint_cfg: dict) -> str:
         "credential_revision",
         "reconnect_automatically",
         "authenticated_images_enabled",
+        "live_paging_enabled",
     )
     selected = {key: endpoint_cfg.get(key) for key in keys}
     return json.dumps(selected, sort_keys=True, separators=(",", ":"))
@@ -2422,6 +2693,15 @@ class EndpointTransportWorker:
         self.index = index
         self.endpoint_cfg = normalize_endpoint(endpoint_cfg, index)
         self.signature = endpoint_worker_signature(self.endpoint_cfg)
+        self.paging_namespace = profile_namespace(self.endpoint_cfg)
+        self.paging_capable = bool(self.endpoint_cfg["live_paging_enabled"]
+                                   and getattr(app, "paging_available", False)
+                                   and self.paging_namespace not in getattr(app, "paging_denials", set()))
+        self.paging_status = "Waiting for the PBX to report live paging."
+        self.paging_continuous = False
+        self.presence_due = time.monotonic() + 30
+        if self.paging_capable:
+            self.endpoint_cfg["_live_listener"] = self
         self.stop_event = threading.Event()
         self.response_lock = threading.Lock()
         self.response = None
@@ -2452,9 +2732,77 @@ class EndpointTransportWorker:
         )
         self.receipt_thread.start()
         self.thread.start()
+        if self.paging_capable:
+            threading.Thread(target=self._refresh_presence, name=f"PagePresence-{self.index+1}", daemon=True).start()
+
+    def _refresh_presence(self):
+        # Stream heartbeats are inbound only. Refresh the PBX's 45-second
+        # presence lease without holding up receipts or touching a feed cursor.
+        while not self.stop_event.wait(1):
+            if not self.paging_is_current():
+                return
+            if time.monotonic() < self.presence_due:
+                continue
+            generation = self._authenticated_generation()
+            if generation is None:
+                continue
+            self.presence_due = time.monotonic() + 30
+            try:
+                data, _ = fetch_endpoint(pbx_recent_url(self.endpoint_cfg, limit=1),
+                                         endpoint_auth_headers(self.endpoint_cfg))
+                ensure_api_ok(data)
+                identity = data.get("client", {}).get("client_id")
+                if (identity and identity != self.endpoint_cfg.get("desktop_client_id")
+                        and self._generation_is_current(generation)):
+                    self.stop()
+                    self.app.wakeup_event.set()
+                    return
+            except UnauthorizedError:
+                self._invalidate_auth(revoked=True, generation=generation)
+            except RateLimitedError as exc:
+                self.presence_due = time.monotonic() + exc.retry_after
+            except Exception:
+                self.paging_status = "Listener presence could not be refreshed. Retrying."
+
+    def paging_is_current(self):
+        return (self.paging_capable and not self.revoked_event.is_set() and self._is_current()
+                and not self.app.stop_event.is_set() and self.app.paging_available
+                and self.paging_namespace not in self.app.paging_denials
+                and time.monotonic() >= self.app.paging.output_retry
+                and not self.app.config.get("audio_muted", False)
+                and self.paging_namespace == profile_namespace(self.app.config["endpoints"][self.index]))
+
+    def page_chunk(self, session, offset):
+        return fetch_page_chunk(self.endpoint_cfg, session, offset)
+
+    def paging_denied(self):
+        # A listener permission failure must not disable ordinary delivery.
+        if self.paging_is_current():
+            self.app.paging_denials.add(self.paging_namespace)
+            self._drop_paging()
+            self.app.wakeup_event.set()
+
+    def _drop_paging(self):
+        self.paging_continuous = False
+        if self.paging_capable:
+            self.app.paging.disconnect(self)
+
+    def _paging_snapshot(self, value, *, server_time=None):
+        if not self.paging_is_current():
+            return
+        try:
+            if value is not None:
+                self.app.paging.snapshot(self, value, continuous=self.paging_continuous,
+                    server_time=server_time if server_time is not None else time.time() + getattr(self, "server_clock_skew", 0))
+            self.paging_continuous = True
+        except Exception:
+            # An output or thread failure cannot interrupt a notification cursor.
+            self._drop_paging()
+            self.paging_status = "Live paging could not start. Check the audio device."
 
     def stop(self) -> None:
         self.stop_event.set()
+        self._drop_paging()
         self._invalidate_auth()
         self.authenticated_event.set()
         with self.response_lock:
@@ -2473,6 +2821,7 @@ class EndpointTransportWorker:
             self.last_stream_signal = 0.0
             self.stream_ready.clear()
         if revoked:
+            self._drop_paging()
             with self.response_lock:
                 response = self.response
             shutdown_socket(response_socket(response))
@@ -2541,7 +2890,11 @@ class EndpointTransportWorker:
             if hasattr(self.app, "bind_desktop_identity"):
                 self.app.bind_desktop_identity(self.index, self.signature, identifier)
             self._invalidate_auth()
+            self._drop_paging()
+            if hasattr(self.app, "notification_audio") and self.endpoint_cfg["desktop_client_id"]:
+                self.app.notification_audio.cancel_namespace(self.paging_namespace)
             self.endpoint_cfg["desktop_client_id"] = identifier
+            self.paging_namespace = profile_namespace(self.endpoint_cfg)
             self.preferred_transport = None
             self.endpoint_cfg["last_stream_id"] = ""
             self.endpoint_cfg["last_event_id"] = ""
@@ -2584,7 +2937,7 @@ class EndpointTransportWorker:
                 # A cursor reset is a fresh baseline, never a continuation.
                 if reconnect_requested and not getattr(self, "cursor_reset_requested", False):
                     continuation_cursor = self.endpoint_cfg.get("last_stream_id", "")
-                if not bool(self.endpoint_cfg.get("reconnect_automatically", True)):
+                if not reconnect_requested and not bool(self.endpoint_cfg.get("reconnect_automatically", True)):
                     self._status("DISCONNECTED", f"{name}: live stream closed; automatic reconnect is off")
                     self.stop_event.wait()
                     return
@@ -2604,6 +2957,7 @@ class EndpointTransportWorker:
                 self.stop_event.wait()
                 return
             except TlsRequiredError as exc:
+                self._drop_paging()
                 if self.stop_event.is_set():
                     return
                 message = f"{name}: {exc}"
@@ -2622,6 +2976,7 @@ class EndpointTransportWorker:
                 self._run_live_polling()
                 return
             except RateLimitedError as exc:
+                self._drop_paging()
                 if self.stop_event.is_set():
                     return
                 message = f"{name}: {exc}"
@@ -2632,6 +2987,7 @@ class EndpointTransportWorker:
                 self._run_live_polling()
                 return
             except Exception as exc:
+                self._drop_paging()
                 if self.stop_event.is_set():
                     return
                 if self.revoked_event.is_set():
@@ -2671,6 +3027,7 @@ class EndpointTransportWorker:
         if not negotiate_transport and hasattr(self.app, "remember_polling_fallback"):
             self.app.remember_polling_fallback(self.index, self.signature,
                 retry_after=getattr(self, "sse_retry_after", 86400))
+        self._drop_paging()
         self._invalidate_auth()
         self.app.inbox.expire_active(profile_namespace(self.endpoint_cfg), include_displayed=False)
         self._status("CONNECTING", f"{name}: establishing live polling")
@@ -2681,6 +3038,7 @@ class EndpointTransportWorker:
                 if self.revoked_event.is_set():
                     raise UnauthorizedError("Desktop credentials require review before reconnecting.")
                 if last_poll is not None and time.monotonic() - last_poll > max(15, 3 * poll_interval):
+                    self._drop_paging()
                     cursor = ""
                     baseline.reset()
                     seen_cursors.clear()
@@ -2756,6 +3114,13 @@ class EndpointTransportWorker:
                     generation = self.auth_generation
                 self.app.clear_fault(f"endpoint-{self.index}")
                 self.server_clock_skew = server_time - time.time()
+                self.presence_due = time.monotonic() + 30
+                if next_cursor is not None and reset:
+                    self._drop_paging()
+                self._paging_snapshot(data.get("live_paging"), server_time=server_time)
+                if self.paging_capable:
+                    # Keep listener presence recent even for a long server polling interval.
+                    delay = min(delay, 30.0)
                 self._status("POLLING", f"{name}: Connected (polling; {poll_interval:g} seconds)")
                 for payload in fresh:
                     self._accept_payload(payload, json.dumps(payload), delivery_source="live polling",
@@ -2792,6 +3157,7 @@ class EndpointTransportWorker:
                 self.stop_event.wait()
                 return
             except Exception as exc:
+                self._drop_paging()
                 baseline.reset()
                 cursor = ""
                 validator = ""
@@ -2880,9 +3246,14 @@ class EndpointTransportWorker:
             if self.revoked_event.is_set():
                 raise UnauthorizedError("Desktop credentials require review before reconnecting.")
             generation = self.auth_generation
+        planned = False
         try:
-            return self._consume_authenticated_stream(response, generation)
+            authenticated, reconnect = self._consume_authenticated_stream(response, generation)
+            planned = authenticated and reconnect and not self.cursor_reset_requested
+            return authenticated, reconnect
         finally:
+            if not planned:
+                self._drop_paging()
             self._invalidate_auth()
 
     def _consume_authenticated_stream(self, response, generation: int) -> tuple[bool, bool]:
@@ -2966,13 +3337,22 @@ class EndpointTransportWorker:
                 continue
             if not authenticated:
                 raise StreamProtocolError(f"PBX sent '{event.name}' before authentication completed.")
-            if event.name in {"_heartbeat", "notification"}:
+            if event.name in {"_heartbeat", "notification", "live_paging"}:
                 first_signal = not self.stream_ready.is_set()
                 self.last_stream_signal = time.monotonic()
                 watchdog.renew(self.last_stream_signal + SSE_READ_TIMEOUT_SECONDS)
                 self.stream_ready.set()
                 if first_signal:
                     self._status("AUTHENTICATED", f"{endpoint_display_name(self.index, self.endpoint_cfg)}: connected with live stream activity")
+            if event.name == "live_paging":
+                # An inherited SSE ID belongs to a notification, never a page.
+                if self.paging_capable:
+                    try:
+                        snapshot = json.loads(event.data)
+                    except (ValueError, RecursionError):
+                        snapshot = {}
+                    self._paging_snapshot(snapshot if isinstance(snapshot, dict) else {})
+                continue
             if event.name == "notification":
                 try:
                     payload = json.loads(event.data)
@@ -3129,7 +3509,12 @@ class MassNotifyApp:
             on_success=lambda: self.clear_fault("speech"),
             on_activity=self.speech_activity,
             enabled=self.config.get("announcement_tts_enabled", True),
+            muted=self.config["audio_muted"], chime_enabled=self.config["chime_enabled"],
             voice=self.config.get("announcement_tts_voice", DEFAULT_VOICE))
+        self.paging = paging.LivePaging(self.notification_audio, opening_chime=self.live_page_chime)
+        self.paging_available = False
+        self.paging_denials = set()
+        self.paging_window = None
         self.voice_downloads = VoiceDownloads()
         self.presenter = AlertPresenter(root,
             on_displayed=self.alert_displayed, on_acknowledged=self.alert_acknowledged,
@@ -3187,13 +3572,48 @@ class MassNotifyApp:
                     raise ApiError("The alert's desktop profile is no longer active.")
                 profile = dict(profiles[0])
         return fetch_image_bytes(alert.image_url, source_endpoint=alert.source_endpoint,
-            endpoint_cfg=profile, event_id=alert.event_id, image_authentication=alert.image_authentication)
+            endpoint_cfg=self._listening_profile(profile) if profile else None,
+            event_id=alert.event_id, image_authentication=alert.image_authentication)
+
+    def _listening_profile(self, profile):
+        # Keep the capability consistent on media, incident and connection checks.
+        result = dict(profile)
+        with self.worker_lock:
+            for worker in self.workers.values():
+                if (getattr(worker, "paging_capable", False) and worker.signature == endpoint_worker_signature(profile)
+                        and worker.paging_namespace == profile_namespace(profile)):
+                    result["_live_listener"] = worker
+                    break
+        return result
+
+    def live_page_chime(self, index: int) -> bytes:
+        # Read the saved option on the first chunk without restarting the SSE
+        # stream or reusing a stale preference from the transport worker.
+        cfg = self.config
+        profile = cfg["endpoints"][index]
+        if (cfg.get("audio_muted") or not cfg.get("chime_enabled", True)
+                or not profile["live_paging_enabled"] or not profile["live_paging_chime"]):
+            return b""
+        try:
+            pcm = paging_chime_pcm(resource_path(AUDIO_DIR_NAME) / DEFAULT_AUDIO_NAME)
+        except (OSError, ValueError):
+            self.record_fault("paging-chime", "Opening chime unavailable. Live caller audio will still play.")
+            return b""
+        self.clear_fault("paging-chime")
+        return pcm
 
     def play_notification_sound(self, _alert) -> float:
         if not wants_beep(getattr(_alert, "beep", True)):
             return 0.0
         try:
-            duration = play_alert_sound(self.get_config().get("audio_sound", DEFAULT_AUDIO_NAME))
+            # The audio queue lock is held here. Enrollment changes take the
+            # config lock before cancelling old audio, so never acquire it here.
+            # Settings publish a replacement dict for these three preferences.
+            cfg = self.config
+            preview = _alert.get("preview_sound") if isinstance(_alert, dict) else None
+            if cfg.get("audio_muted") or (not preview and not cfg.get("chime_enabled", True)):
+                return 0.0
+            duration = play_alert_sound(preview or cfg.get("audio_sound", DEFAULT_AUDIO_NAME))
             self.clear_fault("audio")
             return duration
         except Exception as exc:
@@ -3293,6 +3713,8 @@ class MassNotifyApp:
         self.begin_network_recovery()
         for worker in workers:
             worker.stop_event.set()
+            if hasattr(self, "paging"):
+                self.paging.disconnect(worker)
         if workers:
             def retire():
                 for worker in workers:
@@ -3360,7 +3782,7 @@ class MassNotifyApp:
             current_profile()
             headers = {"Accept": "application/json", "Content-Type": "application/json",
                        "User-Agent": f"{APP_SHORT_NAME}/{APP_VERSION}",
-                       **endpoint_auth_headers(profile), **desktop_client_headers()}
+                       **endpoint_auth_headers(self._listening_profile(profile)), **desktop_client_headers()}
             req = urllib.request.Request(normalize_pbx_address(profile["endpoint"]) + path,
                 data=json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None,
                 headers=headers, method=method)
@@ -3383,6 +3805,50 @@ class MassNotifyApp:
                                 preflight=current_profile, expected_test=record["payload"].get("test_only"))
         windows[key] = IncidentResponseWindow(self.root, client)
 
+    def listener_status(self, index, cfg):
+        profile = cfg["endpoints"][index]
+        if not profile["live_paging_enabled"]:
+            return "Live paging is off."
+        if not cfg.get("enabled") or not profile["enabled"]:
+            return "Monitoring is off."
+        if cfg.get("audio_muted"):
+            return "Muted. Live paging is unavailable."
+        if profile_namespace(profile) in self.paging_denials:
+            return "Paging permission denied. Check enrollment, then select Reconnect."
+        if not self.paging_available:
+            return "Playback unavailable. Check your Windows output device."
+        with self.worker_lock:
+            worker = self.workers.get(index)
+            if not worker or not worker.authenticated_event.is_set():
+                return "Waiting for an authenticated PBX connection."
+            current = self.paging.active
+            if current and current.owner is worker:
+                return current.error or ("Playing a live page." if current.playing else "Connecting to a page.")
+            return worker.paging_status
+
+    def refresh_paging(self):
+        session = self.paging.active
+        if self.paging_window and self.paging_window.session is not session:
+            self.paging_window.close()
+        if session and not session.cancelled.is_set():
+            if not self.paging_window:
+                self.paging_window = LivePageWindow(self, session)
+            self.paging_window.refresh()
+        elif self.paging_window:
+            self.paging_window.close()
+        settings = self.settings_window
+        if (settings and settings.window.winfo_exists()
+                and time.monotonic() >= getattr(self, "_next_listener_status", 0)):
+            self._next_listener_status = time.monotonic() + .5
+            cfg = self.get_config()
+            for index, form in enumerate(settings.endpoint_forms):
+                state = self.listener_status(index, cfg)
+                if any(form[key].get() != cfg["endpoints"][index][key]
+                       for key in ("live_paging_enabled", "live_paging_chime")):
+                    state = "Save to apply this change."
+                if form["paging_state"].cget("text") != state:
+                    form["paging_state"].configure(text=state)
+
     def show_health(self) -> None:
         with self.worker_lock:
             lines = [f"PBX {index + 1}: {state}\n{detail}" for index, (state, detail) in self.transport_statuses.items()]
@@ -3402,6 +3868,10 @@ class MassNotifyApp:
         lines.append("Delivery receipts retry automatically. Dismiss and read actions stay on this device. "
                      "To retry an incident response, open History and select Unconfirmed only.")
         cfg = self.get_config()
+        if hasattr(self, "paging"):
+            for index, profile in enumerate(cfg["endpoints"]):
+                if profile["endpoint"]:
+                    lines.append(f"PBX {index+1} live paging — " + self.listener_status(index, cfg))
         if cfg.get("downloaded_update_tag"):
             lines.append(f"Update {cfg['downloaded_update_tag']} downloaded for administrator review: {cfg.get('downloaded_update_path', '')}")
         if cfg.get("last_update_error"):
@@ -3418,6 +3888,8 @@ class MassNotifyApp:
                 messagebox.showerror("Diagnostics", str(exc))
 
     def reconnect_now(self) -> None:
+        if hasattr(self, "paging_denials"):
+            self.paging_denials.clear()
         with self.worker_lock:
             workers = list(self.workers.values())
             self.workers.clear()
@@ -3454,8 +3926,40 @@ class MassNotifyApp:
                 return self.inbox.cursor(profile_namespace(endpoint))
             return safe_string(endpoint.get(key, ""))
 
+    def _retire_audio_workers(self, indices):
+        with self.worker_lock:
+            retiring = [self.workers.pop(index) for index in indices if index in self.workers]
+            for worker in retiring:
+                self.transport_statuses.pop(worker.index, None)
+        for worker in retiring:
+            worker.stop()
+        self.wakeup_event.set()
+
+    def set_audio_muted(self, muted):
+        with self.config_lock:
+            updated = normalize_config(dict(self.config, audio_muted=bool(muted)))
+            save_config(updated)
+            self.config = updated
+        self.notification_audio.configure(updated["announcement_tts_enabled"], updated["announcement_tts_voice"],
+                                          muted=muted, chime_enabled=updated["chime_enabled"])
+        if muted:
+            self.paging_available = False
+        self._retire_audio_workers([i for i, p in enumerate(updated["endpoints"]) if p["live_paging_enabled"]])
+
+    def disable_listener(self, index):
+        # Disabling takes effect immediately. Enabling requires saving the profile.
+        with self.config_lock:
+            updated = normalize_config(self.config)
+            if not updated["endpoints"][index]["live_paging_enabled"]:
+                return
+            updated["endpoints"][index]["live_paging_enabled"] = False
+            save_config(updated)
+            self.config = updated
+        self._retire_audio_workers([index])
+
     def update_settings(self, *, endpoints: list[dict], enabled: bool,
                         startup_enabled: bool, auto_update_enabled: bool, audio_sound: str,
+                        audio_muted: bool | None = None, chime_enabled: bool | None = None,
                         announcement_tts_enabled: bool | None = None,
                         announcement_tts_voice: str | None = None) -> None:
         staged_targets = []
@@ -3507,6 +4011,8 @@ class MassNotifyApp:
                 updated = normalize_config(dict(self.config, endpoints=new_profiles, enabled=bool(enabled),
                     startup_enabled=bool(startup_enabled), auto_update_enabled=bool(auto_update_enabled),
                     audio_sound=safe_audio_name(audio_sound or DEFAULT_AUDIO_NAME),
+                    audio_muted=self.config.get("audio_muted", False) if audio_muted is None else bool(audio_muted),
+                    chime_enabled=self.config.get("chime_enabled", True) if chime_enabled is None else bool(chime_enabled),
                     announcement_tts_enabled=(self.config.get("announcement_tts_enabled", True)
                                               if announcement_tts_enabled is None else bool(announcement_tts_enabled)),
                     announcement_tts_voice=safe_voice(announcement_tts_voice or self.config.get("announcement_tts_voice"))))
@@ -3519,6 +4025,25 @@ class MassNotifyApp:
                     except OSError:
                         log("Could not remove an unused staged credential")
                 raise
+        if hasattr(self, "paging"):
+            for old, candidate in zip(previous, new_profiles):
+                if (not candidate["enabled"] or profile_namespace(old) != profile_namespace(candidate)
+                        or old["credential_revision"] != candidate["credential_revision"]):
+                    self.notification_audio.cancel_namespace(profile_namespace(old))
+            # Fence old audio and streams before the replacement baseline poll.
+            with self.worker_lock:
+                stale = [w for i, w in self.workers.items() if
+                         not enabled or w.signature != endpoint_worker_signature(new_profiles[i])
+                         or (w.paging_capable and updated["audio_muted"])]
+                for worker in stale:
+                    self.workers.pop(worker.index, None)
+                    self.transport_statuses.pop(worker.index, None)
+            for worker in stale:
+                worker.stop()
+            for worker in stale:
+                self.paging_denials.discard(worker.paging_namespace)
+            if updated["audio_muted"]:
+                self.paging_available = False
         for target in retired_targets:
             try:
                 _delete_windows_credential(target)
@@ -3526,7 +4051,8 @@ class MassNotifyApp:
                 log("Could not remove a retired credential")
         set_startup_enabled(startup_enabled)
         if hasattr(self, "notification_audio"):
-            self.notification_audio.configure(updated["announcement_tts_enabled"], updated["announcement_tts_voice"])
+            self.notification_audio.configure(updated["announcement_tts_enabled"], updated["announcement_tts_voice"],
+                                              muted=updated["audio_muted"], chime_enabled=updated["chime_enabled"])
             if not updated["announcement_tts_enabled"]:
                 self.clear_fault("speech")
             if not enabled:
@@ -3679,18 +4205,29 @@ class MassNotifyApp:
         log(f"PBX {index + 1}: using live polling; retained records form a discard baseline.")
 
     def monitor_loop(self) -> None:
+        next_device_check = 0.0
         next_maintenance = time.monotonic() + 3600
         while not self.stop_event.is_set():
             try:
                 with self.config_lock:
                     cfg = normalize_config(dict(self.config))
                 desired = dict(active_endpoints(cfg)) if cfg.get("enabled", True) else {}
+                wants_pages = not cfg.get("audio_muted") and any(p["live_paging_enabled"] for p in desired.values())
+                now = time.monotonic()
+                if not wants_pages or now < self.paging.output_retry:
+                    self.paging_available = False
+                    next_device_check = 0.0
+                elif now >= next_device_check:
+                    self.paging_available = StreamingPlayback.available()
+                    next_device_check = now + 3
                 retiring = []
                 with self.worker_lock:
                     for index, worker in list(self.workers.items()):
                         candidate = desired.get(index)
                         changed = candidate is None or worker.signature != endpoint_worker_signature(candidate)
-                        if changed or not worker.thread.is_alive():
+                        capable = bool(candidate and candidate["live_paging_enabled"] and self.paging_available
+                                       and profile_namespace(candidate) not in self.paging_denials)
+                        if changed or worker.paging_capable != capable or not worker.thread.is_alive():
                             retiring.append(worker)
                             self.workers.pop(index, None)
                             self.transport_statuses.pop(index, None)
@@ -3785,6 +4322,12 @@ class MassNotifyApp:
 
     def _process_ui_queue(self) -> None:
         self.check_delivery_resume()
+        if hasattr(self, "paging"):
+            try:
+                self.refresh_paging()
+            except Exception:
+                self.paging.stop(self.paging.active)
+                self.record_fault("paging-ui", "Live page controls are unavailable. Playback stopped.")
         toast = getattr(self, "fault_toast", None)
         if toast is not None:
             with self.faults_lock:
@@ -3910,6 +4453,7 @@ class MassNotifyApp:
                                 successes += 1
                                 continue
                             raise StreamProtocolError("The monitor has no recent heartbeat or notification. Check Health and the PBX streaming/proxy configuration.")
+                        endpoint_cfg = self._listening_profile(endpoint_cfg)
                         data, _raw, _server_time = fetch_endpoint(pbx_recent_url(endpoint_cfg, limit=1),
                             endpoint_auth_headers(endpoint_cfg), include_server_time=True)
                         ensure_api_ok(data)
@@ -3940,7 +4484,7 @@ class MassNotifyApp:
                                     raise ApiError("Authenticated handshake test timed out.")
 
                             for event in iter_sse_events(response, on_activity=enforce_test_deadline, emit_heartbeats=True):
-                                if handshake_ok and event.name in {"_heartbeat", "notification"}:
+                                if handshake_ok and event.name in {"_heartbeat", "notification", "live_paging"}:
                                     stream_ok = True
                                     break
                                 if event.name == "_heartbeat" and not handshake_ok:
@@ -3995,6 +4539,10 @@ class MassNotifyApp:
             return
         self.stop_event.set()
         self.wakeup_event.set()
+        if hasattr(self, "paging"):
+            self.paging.close()
+            if self.paging_window:
+                self.paging_window.close()
         self.presenter.shutdown()
         self.notification_audio.close()
         self.voice_downloads.cancel()
@@ -4010,6 +4558,8 @@ class MassNotifyApp:
                     worker.stop()
                 for worker in workers:
                     worker.thread.join(max(0, shutdown_deadline - time.monotonic()))
+                if hasattr(self, "paging") and self.paging.thread:
+                    self.paging.thread.join(max(0, shutdown_deadline - time.monotonic()))
             finally:
                 self._shutdown_ready.set()
         self._shutdown_ready = threading.Event()
@@ -4051,6 +4601,8 @@ def main() -> None:
         from sll_presentation_probe import check_presentation
         try:
             check_presentation(SettingsWindow._configure_style)
+            from sll_paging_probe import check_paging
+            check_paging(sys.modules[__name__])
         except Exception:
             raise SystemExit(1) from None
         return
