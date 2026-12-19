@@ -122,7 +122,7 @@ class SettingsTests(IsolatedClientTest):
         self.assertIs(saved["announcement_tts_enabled"], False)
         self.assertEqual(saved["announcement_tts_voice"], "de_DE-thorsten-low")
         self.assertEqual(saved["endpoints"][0]["username"], self.profile["username"])
-        self.instance.notification_audio.configure.assert_called_once_with(False, "de_DE-thorsten-low")
+        self.instance.notification_audio.configure.assert_called_once_with(False, "de_DE-thorsten-low", muted=False, chime_enabled=True)
 
     def test_failed_save_does_not_apply_speech_preferences(self):
         with patch.object(client, "save_config", side_effect=OSError("disk full")):

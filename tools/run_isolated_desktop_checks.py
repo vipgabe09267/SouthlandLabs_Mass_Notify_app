@@ -156,7 +156,7 @@ def main():
             run_check(kernel, desktop_name, wrapper, "packaged presentation", output_path, application=application)
             with output_path.open("a", encoding="utf-8") as log:
                 log.write("PASS: packaged presentation exited successfully.\n")
-            print("PASS packaged presentation: always-on-top, native z-order, labels, image/plain layout and Dismiss", flush=True)
+            print("PASS packaged presentation: native z-order, labels, image/plain layout, dismissal, live page indicator and PCM ordering", flush=True)
     finally:
         user.CloseDesktop(desktop)
     print("All UI fixtures passed without switching or displaying on the input desktop.")

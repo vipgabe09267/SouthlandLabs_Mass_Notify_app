@@ -6,6 +6,7 @@ Settings previews use their existing output path independently.
 from __future__ import annotations
 
 import ctypes
+from collections import deque
 import os
 from pathlib import Path
 import struct
@@ -162,6 +163,78 @@ class _WaveOutDevice:
                     if not any(device is self for device in _QUARANTINED_DEVICES):
                         _QUARANTINED_DEVICES.append(self)
             raise
+
+
+class StreamingPlayback(_WaveOutDevice):
+    """One waveOut handle per page. Keep prepared buffers alive until WHDR_DONE."""
+    RATE = 16000
+    MAX_QUEUED = 16000  # Half a second at the driver, plus a bounded receive window.
+
+    def __init__(self, *, api=None):
+        super().__init__(b"", WavInfo(0, 1, self.RATE, 16, 1, 0), api=api)
+        self.buffers = deque()
+        self.buffered = 0
+
+    @classmethod
+    def available(cls):
+        """WAVE_FORMAT_QUERY checks the default output without opening it."""
+        try:
+            query = cls()
+            return query.api.waveOutOpen(None, 0xffffffff, ctypes.byref(query.format), 0, 0, 1) == 0
+        except (OSError, AttributeError, PlaybackError):
+            return False
+
+    def queued(self):
+        while self.buffers:
+            header, _buffer = self.buffers[0]
+            if not header.flags & WHDR_DONE:
+                break
+            self._unprepare()
+        return self.buffered
+
+    def _unprepare(self):
+        header, _buffer = self.buffers[0]
+        self._check(self.api.waveOutUnprepareHeader(self.handle, ctypes.byref(header),
+                                                    ctypes.sizeof(header)), "release page audio")
+        self.buffered -= header.length
+        self.buffers.popleft()
+
+    def write(self, pcm):
+        if not self.opened or not pcm or len(pcm) % 2 or len(pcm) + self.buffered > self.MAX_QUEUED:
+            raise PlaybackError("Invalid page audio buffer.")
+        buffer = ctypes.create_string_buffer(pcm)
+        header = WaveHeader(data=ctypes.cast(buffer, ctypes.c_void_p), length=len(pcm))
+        self._check(self.api.waveOutPrepareHeader(self.handle, ctypes.byref(header),
+                                                  ctypes.sizeof(header)), "prepare page audio")
+        self.buffers.append((header, buffer))
+        self.buffered += len(pcm)
+        self._check(self.api.waveOutWrite(self.handle, ctypes.byref(header),
+                                          ctypes.sizeof(header)), "queue page audio")
+
+    def reset(self):
+        if not self.opened:
+            return
+        self._check(self.api.waveOutReset(self.handle), "stop page audio")
+        deadline = time.monotonic() + CLEANUP_SECONDS
+        while self.buffers:
+            try:
+                self._unprepare()
+            except PlaybackError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+    def close(self, *, reset=True):
+        if self.opened and (reset or self.buffers):
+            try:
+                self.reset()
+            except BaseException:
+                # Never free a sample while Windows may still own its pointer.
+                with _DEVICE_STATE:
+                    if self not in _QUARANTINED_DEVICES:
+                        _QUARANTINED_DEVICES.append(self)
+                raise
+        super().close(reset=False)
 
 
 class SpeechPlayback:

@@ -9,6 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,11 +20,11 @@ import wave
 from sll_audio import inspect_wav
 from sll_presentation import explicit_test_mode, field
 from sll_voices import DEFAULT_VOICE, VOICES, VoiceStore, safe_voice, playback_voice
-from sll_protocol import wants_beep
+from sll_protocol import MAX_SPEECH_TEXT, desktop_audio, wants_beep
 from sll_speech_worker import PiperWorker, speech_command
 from sll_playback import SpeechPlayback
 
-MAX_TEXT = 2000
+MAX_TEXT = MAX_SPEECH_TEXT
 MAX_SPEECH_SECONDS = 120
 SYNTHESIS_TIMEOUT = 60
 
@@ -38,10 +39,28 @@ def incident_voice(alert, preferred, resolve):
     return resolve(preferred)
 
 
+def audio_directive(alert):
+    if isinstance(alert, dict):
+        if "desktop_audio" in alert:
+            return desktop_audio(alert["desktop_audio"])
+        return None
+    return field(alert, "desktop_audio", None)
+
+
 def announcement_text(alert) -> str:
     kind = str(field(alert, "kind")).lower()
     if kind not in {"announcement", "alert"}:
         return ""
+    directive = audio_directive(alert)
+    if directive is not None:
+        if not directive["tts"]:
+            return ""
+        # Keep the sender's speech separate from visible text and footers.
+        value = " ".join(directive["speech_text"].replace("[", " ").replace("]", " ").split())
+        if (value and explicit_test_mode(alert) is True
+                and not re.match(r"^(?:this is (?:only )?a[n]? )?(?:test|drill|exercise)\b", value, re.I)):
+            value = "Test alert. " + value if kind == "alert" else "Test announcement. " + value
+        return value
     # Use the normalized text, never image URLs, XML, HTML or raw payloads.
     body = str(field(alert, "body") or field(alert, "description") or "").strip()
     instructions = str(field(alert, "instructions") or "").strip()
@@ -163,7 +182,8 @@ class AudioJob:
 class NotificationAudio:
     """Serialize tones and speech; higher priority alerts interrupt immediately."""
     def __init__(self, *, tone, stop, on_error, on_success=None, on_activity=None, enabled=True, voice=DEFAULT_VOICE,
-                 synthesize=None, play=None, playback=None, resolve_voice=playback_voice):
+                 synthesize=None, play=None, playback=None, resolve_voice=playback_voice,
+                 muted=False, chime_enabled=True):
         self._tone, self._stop, self._on_error = tone, stop, on_error
         self._on_success = on_success
         self._on_activity = on_activity
@@ -172,6 +192,9 @@ class NotificationAudio:
         self._playback = playback if playback is not None else (SpeechPlayback() if play is None else None)
         self._resolve_voice = resolve_voice
         self._enabled = bool(enabled)
+        self._muted = bool(muted)
+        self._chime_enabled = bool(chime_enabled)
+        self._paging = False
         self._voice = safe_voice(voice)
         self._condition = threading.Condition()
         self._pending: list[AudioJob] = []
@@ -196,8 +219,21 @@ class NotificationAudio:
 
     def submit(self, record_id, alert, priority, expires=None, *, voice=None, speech_enabled=None, tone_enabled=True):
         with self._condition:
-            if self._closed or record_id in self._completed:
+            if self._closed or getattr(self, "_muted", False) or record_id in self._completed:
                 return
+            directive = audio_directive(alert)
+            if directive is not None:
+                tone_enabled = tone_enabled and directive["tone"]
+                if not directive["tts"]:
+                    speech_enabled = False
+            else:
+                tone_enabled = tone_enabled and wants_beep(field(alert, "beep", True))
+            if not field(alert, "preview_sound", ""):
+                tone_enabled = tone_enabled and getattr(self, "_chime_enabled", True)
+            if speech_enabled is None and not getattr(self, "_enabled", True):
+                speech_enabled = False
+            if not tone_enabled and speech_enabled is False:
+                return  # A silent alert must not preempt an audible alert.
             if any(j.record_id == record_id for j in self._pending) or (
                     self._active and self._active.record_id == record_id
                     and not self._active.cancelled.is_set()):
@@ -210,7 +246,6 @@ class NotificationAudio:
             job = AudioJob(record_id, alert, priority, expires, threading.Event(),
                            safe_voice(voice) if voice is not None else None,
                            speech_enabled, tone_enabled, time.monotonic())
-            job.tone_enabled = tone_enabled and wants_beep(field(alert, "beep", True))
             if expires is not None:
                 job.deadline = time.monotonic() + max(0, expires - time.time())
             self._pending.append(job)
@@ -224,15 +259,45 @@ class NotificationAudio:
                 self._active.cancelled.set()
                 self._halt()
 
-    def configure(self, enabled, voice=DEFAULT_VOICE):
+    def cancel_namespace(self, namespace):
         with self._condition:
+            self._pending[:] = [j for j in self._pending if field(j.alert, "source_namespace") != namespace]
+            if self._active and field(self._active.alert, "source_namespace") == namespace:
+                self._active.cancelled.set()
+                self._halt()
+
+    def configure(self, enabled, voice=DEFAULT_VOICE, *, muted=False, chime_enabled=True):
+        with self._condition:
+            disable_speech = self._enabled and not enabled
+            disable_chime = self._chime_enabled and not chime_enabled
+            self._muted = bool(muted)
+            self._chime_enabled = bool(chime_enabled)
             self._enabled = bool(enabled)
             self._voice = safe_voice(voice)
-            if not enabled and self._active:
+            if muted:
+                self.cancel()
+            elif self._active and ((disable_speech and self._active.speech_enabled is not False)
+                                   or (disable_chime and self._active.tone_enabled)):
                 self._active.cancelled.set()
                 self._halt()
         if self._worker and enabled:
             self._worker.prewarm(safe_voice(voice))
+
+    def begin_page(self, cancelled):
+        """Yield the output device on the paging thread. Delivery stays independent."""
+        with self._condition:
+            self._paging = True
+            if self._active:
+                self._active.cancelled.set()
+                self._halt()
+            while self._active and not self._closed and not cancelled.is_set():
+                self._condition.wait(0.05)
+            return not self._closed and not self._muted and not cancelled.is_set()
+
+    def end_page(self):
+        with self._condition:
+            self._paging = False
+            self._condition.notify_all()
 
     def close(self):
         with self._condition:
@@ -281,7 +346,7 @@ class NotificationAudio:
     def _run(self):
         while True:
             with self._condition:
-                self._condition.wait_for(lambda: self._closed or self._pending)
+                self._condition.wait_for(lambda: self._closed or (self._pending and not self._paging))
                 if self._closed:
                     return
                 job = self._pending.pop(0)
@@ -292,7 +357,8 @@ class NotificationAudio:
             tone_finished = time.monotonic()
             try:
                 with self._condition:
-                    duration = self._tone(job.alert) if self._valid(job) and job.tone_enabled else 0
+                    chime = self._chime_enabled or field(job.alert, "preview_sound", "")
+                    duration = self._tone(job.alert) if self._valid(job) and job.tone_enabled and chime else 0
                 tone_finished = time.monotonic() + max(0, min(float(duration), MAX_SPEECH_SECONDS))
                 text = announcement_text(job.alert)
                 with self._condition:
@@ -311,6 +377,8 @@ class NotificationAudio:
                         if not synthesized and self._valid(job):
                             raise RuntimeError("Speech synthesis did not complete")
                         if (synthesized and self._wait(job, max(0, tone_finished - time.monotonic()))):
+                            if duration:
+                                self._stop()  # A delayed Windows chime must not overlap speech.
                             self._activity(job, "playing")
                             speech_completed = self._play_file(job, output)
                             if not speech_completed and self._valid(job):
@@ -335,5 +403,6 @@ class NotificationAudio:
                     elif preparing:
                         self._activity(job, "cancelled")
                     self._active = None
+                    self._condition.notify_all()
                 if self._worker and self._enabled and not self._closed:
                     self._worker.prewarm(self._voice)

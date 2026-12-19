@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.17-beta - 2026-12-18
+
+- Let senders request silence, chime, speech or both. Local mute, chime and speech preferences take priority. Invalid audio instructions leave the visual alert and receipt intact.
+- Add **Listen to live pages** to each PBX profile. It starts off for existing and new profiles. The page window shows the caller's group, PBX and message with a **Stop this page** button.
+- Optionally play the announcement chime before a live caller on the same audio stream. The app uses opening silence for the chime and buffers early speech. Leave it off when the PBX already sends a tone.
+- Keep PBX controls reachable at high Windows scaling by moving secondary actions into **More** when the footer runs out of room.
+- Keep live voice audio in memory and separate from History, receipts and incident responses. Continue delivering written notifications during a page.
+- Stop an idle Windows TLS reader promptly when listening is disabled. Refresh listener presence on the next authenticated poll.
+- Add isolated HTTPS, PCM, display scaling, resource usage and upgrade recovery checks.
+
 ## 1.0.16 - 2026-12-16
 
 - Show the incident severity, operation, sender and language supplied by the PBX. Critical and warning incidents now get urgent presentation even when the announcement itself is marked advisory.

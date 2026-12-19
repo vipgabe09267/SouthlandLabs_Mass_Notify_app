@@ -1,4 +1,56 @@
-# SLL Mass Notify for Windows 1.0.16
+# SLL Mass Notify for Windows 1.0.17-beta
+
+Local validation on Windows 11 x64, December 17–18, 2026. The previous public build is [1.0.16](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/releases/tag/v1.0.16). This build uses the supplied 0.2.5-beta desktop contract. Server candidate `6463cf7956314603a58ce616c0a071b8649efd8a` was unavailable in the public repository and local checkout. Its stated minimum desktop version is 1.0.16-beta.
+
+## What was tested
+
+| Area | Evidence |
+| --- | --- |
+| Regression suite | 535 tests passed in the clean build and independently. These include the existing delivery, image, weather, incident, recovery, voice, updater, startup, tray, History and installation tests. |
+| Notification audio | All 32 combinations of four sender modes, mute, chime and speech. Checked exact speech, explicit drill markers, malformed directives, legacy beep behavior and durable receipts. |
+| Listener discovery | Tested polling, unchanged feeds, authenticated SSE without a page cursor, planned renewal, fresh baselines, 30-second presence refresh and opt-out. |
+| Local HTTPS | Three loopback runs with a temporary certificate. Default trust rejected the fixture. The isolated client then verified TLS with the fixture certificate and checked Basic authentication, profile headers, fragmented SSE, live audio, a simultaneous alert receipt and listener withdrawal. The old idle stream stopped within the one-second test deadline. |
+| Live playback | Checked empty and partial chunks, large responses, missing samples, rolling-window jumps, delayed output, final bytes, short pages and duplicates. Repeated snapshots retained their offset. Manual stop, changing profiles or enrollment, sleep, revocation, mute and shutdown stopped output. |
+| Optional opening chime | Tested saved per-PBX choices, default off, global chime and mute preferences, partial silence across chunks, immediate speech, gaps, late joins, missing assets and cancellation. Loopback HTTPS checks passed with the chime enabled and disabled. |
+| Chime timing | The packaged opening tone had 51,852 mono samples at 16 kHz. The four notes matched the older PBX default within 1 Hz. A Windows test checked the exact sequence before replacing output with silence. With immediate speech or 3.24 seconds of leading silence, one device received 67,852 samples including the one-second synthetic caller. Stopping during the chime released the device in 229 ms. |
+| Multiple PBXs | One caller at a time. Stop markers are isolated by origin, account, enrollment and page ID. A replacement snapshot can start the next caller without another discovery event. |
+| Resource usage | 100 full-window synthetic pages delivered 12.8 million samples in order. Traced Python allocations peaked at about 1.3 MiB. Thread and handle counts did not increase across the fake-device run. This measures the paging fixture, not total application memory. |
+| Windows audio | Sent six one-second blocks of silence through one native waveOut handle. The output test used about 0.02 CPU seconds over 7.18 seconds. Cancelling a second page closed the device in about 230 ms. Native handles stabilized after initialization across 15 open, play or cancel, and close cycles. |
+| Prior server | The [0.2.4-beta checkout](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/tree/94d7b51751aa597cb608e22907336639a7483e77) produced 251 synthetic events for each of polling and streaming. Each path queued 251 exact receipts, with no extra recipient or history replay. |
+| Desktop UI | Private Windows desktop fixtures cover 100%, 125%, 150% and 200% scaling, normal and compact work areas, long page text, keyboard navigation, notification layout and setup. Work-area tests include simulated secondary monitors with negative coordinates. |
+| Installation | Temporary targets exercise clean setup, upgrade from the actual 1.0.16 payload, interrupted replacement recovery and uninstall. Checks cover all owned files, retained unrelated files, optional voices, imported WAV, preferences, Windows credential references, DPAPI values, History, an unsent receipt and a protected incident retry. |
+| Packaged app | All eight voices synthesized offline using an isolated cache. The packaged app displayed the live page indicator and delivered the expected PCM samples in order. In a local update test the beta channel selected 1.0.17-beta and the stable channel skipped it. |
+
+The installer in the distribution ZIP matched the standalone executable byte for byte. The ZIP passed its SHA-256 check. The December 18 installer SHA-256 is `52ac1dced574250cd80234cccaaaacfd73b6c06f7cd7294e9db076f391d5c89a`.
+
+On December 18 the elevated installer upgraded the earlier local 1.0.17-beta build in place. The executable matched the tested build, all 2,453 installed files and three shortcuts passed verification, and the application reopened in the user session. The saved settings and installation preferences were unchanged. The private desktop also passed the full package upgrade and chime playback checks. At 200% scaling on a compact monitor, the secondary actions moved to **More** and the listener and chime controls remained accessible by keyboard.
+
+The local installer is unsigned. The fixture uses test credentials, temporary shortcut locations, simulated machine registry and administrator permissions, and an isolated user directory. It does not change an installed copy of the application. No live alert, emergency action, call or human response was sent.
+
+## Remaining acceptance checks
+
+- Use a dedicated test enrollment on the candidate PBX to check the 45-second presence display, group assignment, end-of-page timing and live proxy behavior.
+- Check whether the PBX already includes an opening tone. Leave the extra chime off in that case. Timing against a physical phone has not been measured.
+- Listen through the intended Windows speakers and test a physical output-device change, sleep and resume. Check actual multi-monitor placement.
+- Run the elevated installer on a clean Windows machine before broader distribution. Verify the real machine registry, startup and removal paths.
+
+## Repeat the additional checks
+
+Use the [build instructions](README.md#build-and-validation) first. The TLS fixture needs OpenSSL CLI. The upgrade fixture needs a trusted 1.0.16 build workspace containing the source and expanded installer payload, plus the pinned Amy voice in the local build cache.
+
+```powershell
+$python = ".\.venv-build\Scripts\python.exe"
+& $python tools/check_paging_https.py --openssl "C:\Program Files\Git\usr\bin\openssl.exe"
+& $python tools/check_paging_https.py --openssl "C:\Program Files\Git\usr\bin\openssl.exe" --chime
+& $python tools/check_paging_resources.py --silent-output
+& $python tools/run_isolated_desktop_checks.py --application dist/SLL_Mass_Notify/SLL_Mass_Notify.exe --full-payload
+& $python tools/check_windows_upgrade.py --previous C:\path\to\trusted-1.0.16-workspace
+```
+
+<details>
+<summary>Previous validation for 1.0.16</summary>
+
+## SLL Mass Notify for Windows 1.0.16
 
 Windows validation completed December 16, 2026. The starting app was [1.0.15-beta on main](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_app/commit/7fae17c4e0d4769f15d834d0270dd8846a1de9c3). The server comparison used [0.2.4-beta at 94d7b51](https://github.com/vipgabe09267/SouthlandLabs_Mass_Notify_server/tree/94d7b51751aa597cb608e22907336639a7483e77). No server code was changed.
 
@@ -97,3 +149,5 @@ Use the [Windows build instructions](README.md#build-and-validation) first. With
 .\.venv-build\Scripts\python.exe tools/check_server_contract.py C:\path\to\server --php C:\path\to\php.exe
 .\.venv-build\Scripts\python.exe tools/run_isolated_desktop_checks.py --full-payload --application dist/SLL_Mass_Notify/SLL_Mass_Notify.exe
 ```
+
+</details>

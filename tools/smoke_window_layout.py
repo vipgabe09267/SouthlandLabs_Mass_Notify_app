@@ -4,6 +4,7 @@ import ctypes
 from ctypes import wintypes
 import sys
 import tempfile
+from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk
 from unittest import mock
@@ -98,7 +99,35 @@ def check_password_masking(settings):
 
 
 def check_settings_workflow(settings):
+    settings.tabs.select(settings.connection_tab)
+    settings.show_endpoint(0)
+    settings.window.update()
+    if settings.more_button.winfo_ismapped():
+        check_control(settings.window, settings.more_button)
+        menu = settings.window.nametowidget(str(settings.more_button.cget("menu")))
+        assert menu.entrycget(0, "label") == "History" and menu.entrycget("end", "label") == "Exit app"
     form = settings.endpoint_forms[0]
+    assert all(not f["live_paging_enabled"].get() for f in settings.endpoint_forms)
+    assert all(not f["live_paging_chime"].get() for f in settings.endpoint_forms)
+    chime = form["paging_chime_toggle"]
+    assert chime.instate(["disabled"])
+    assert not settings.muted_var.get() and settings.chime_var.get()
+    form["paging_toggle"].invoke()
+    assert form["live_paging_enabled"].get()
+    assert chime.instate(["!disabled"])
+    assert form["paging_toggle"].tk_focusNext() is chime
+    chime.focus_force()
+    settings.window.update()
+    check_control(settings.window, chime)
+    chime.invoke()
+    assert form["live_paging_chime"].get()
+    settings.chime_var.set(False)
+    assert chime.instate(["disabled"])
+    settings.chime_var.set(True)
+    assert chime.instate(["!disabled"])
+    settings.app.get_endpoint_state.return_value = ""
+    collected = settings.collect_settings()
+    assert [item["live_paging_chime"] for item in collected] == [True, False, False]
     form["endpoint"].set("https://first.example.test")
     form["password"].set("fixture password")
     form["endpoint"].set("https://FIRST.example.test:443")
@@ -107,11 +136,40 @@ def check_settings_workflow(settings):
     settings.toggle_password(0)
     form["endpoint"].set("https://second.example.test")
     assert not form["password"].get() and form["password_entry"].cget("show") == "*"
+    assert not form["live_paging_enabled"].get()
+    assert not form["live_paging_chime"].get() and chime.instate(["disabled"])
     settings.test_button.invoke()
     settings.app.update_settings.assert_not_called()
     settings.app.test_now.assert_called_once_with(settings.finish_connection_test)
     settings.finish_connection_test("Saved connection verified.")
     assert settings.connection_test_status.get() == "Saved connection verified."
+
+
+def check_live_page(app, area):
+    session = SimpleNamespace(owner=SimpleNamespace(index=0, endpoint_cfg={"name": "Test PBX"}),
+        page=SimpleNamespace(title="Paging group " * 50, message="Long live message " * 300),
+        error="", playing=True, chime=b"")
+    indicator = app.paging_window = client.LivePageWindow(app, session)
+    window = indicator.window
+    try:
+        fit_window(window, (550, 320), minimum=(280, 180), area=area, position="top_right")
+        window.update()
+        indicator.refresh()
+        window.update()
+        check_control(window, indicator.stop_button)
+        check_control(window, indicator.text)
+        assert indicator.text.yview()[1] < 1
+        indicator.text.see("end-1c")
+        window.update()
+        assert indicator.text.bbox("end-1c"), indicator.text.yview()
+        assert "Test PBX" in indicator.text.get("1.0", "end")
+        assert window.bind("<Escape>") and indicator.stop_button.bind("<Return>")
+        assert indicator.text.tk_focusNext() is indicator.stop_button
+        indicator.stop_button.invoke()
+        app.paging.stop.assert_called_once_with(session)
+        assert not window.winfo_exists()
+    finally:
+        indicator.close()
 
 
 def check_combobox_states(window):
@@ -202,6 +260,7 @@ def main():
                 check_password_masking(settings)
                 check_settings_workflow(settings)
                 with mock.patch.object(client, "Toplevel", side_effect=invisible):
+                    check_live_page(app, area)
                     toast = client.FaultToast(app, "The PBX connection is unavailable. Saved receipts will retry automatically when the network returns.")
                 toast.window.update()
                 work = monitor_work_area(root, primary=True)
